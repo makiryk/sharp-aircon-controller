@@ -27,12 +27,14 @@ class SensorMetric:
 class AirconState:
     is_on: bool
     operation_mode: str         # cool / heat / dry / fan / auto
-    target_temperature: float   # 設定温度 (℃)
+    target_temperature: Optional[float]  # 設定温度 (℃)。自動運転中など機器が未定義(0xFD)を返すと None
     air_volume: str             # auto / low / med / high / silent
-    air_direction: str          # auto / horizontal / upper / lower
+    air_direction: Optional[str]  # auto / horizontal / upper / lower。風向に未対応の機種は None
     internal_temperature: float # 吸込温度 (℃)
     outdoor_temperature: Optional[float] = None
     ip_address: Optional[str] = None
+    device_id: Optional[str] = None  # レイアウト上の機器 ID（複数台の区別に使う）
+    name: Optional[str] = None
 
 @dataclass
 class AirPurifierState:

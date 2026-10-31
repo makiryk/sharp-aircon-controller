@@ -88,16 +88,20 @@ class GeminiDecisionEngine:
             reasons.append("停止中の機器は自動起動しません")
         else:
             heating = snapshot.aircon.operation_mode == "heat"
+            current = snapshot.aircon.target_temperature
             if (t < 19 if heating else t < 24 or di < 68):
-                command.target_temperature = snapshot.aircon.target_temperature + 1
+                if current is not None:
+                    command.target_temperature = current + 1
                 command.air_direction = "lower" if heating else "horizontal"
                 command.air_volume = "low"
-                reasons.append("居住域の冷えを検知し段階的に設定温度を上げます")
+                reasons.append("居住域の冷えを検知し段階的に設定温度を上げます" if current is not None
+                               else "居住域の冷えを検知しましたが設定温度が不明なため風量を弱めます")
             elif not heating and 24 <= t <= 26 and h > 60:
                 command.mode, command.air_volume, command.air_direction = "dry", "low", "horizontal"
                 reasons.append("適温・高湿度のため過冷却を避けて除湿します")
             elif not heating and di > 72 and t > 26:
-                command.target_temperature = snapshot.aircon.target_temperature - 1
+                # From auto mode (no current setting) start cooling at the warm end of the safe range.
+                command.target_temperature = current - 1 if current is not None else 27
                 command.mode, command.air_volume, command.air_direction = "cool", "low", "horizontal"
                 reasons.append("居住域の暑さを段階的に緩和します")
             else:
@@ -109,6 +113,8 @@ class GeminiDecisionEngine:
                 reasons.append("成層化を検知し気流で攪拌します")
             if heating and snapshot.vertical_temp_diff < -2:
                 command.air_direction = "lower"
+            if snapshot.aircon.air_direction is None:
+                command.air_direction = None  # unit without A4 support
             # Already satisfied recommendations must not cause repeated writes.
             for field, current in (("mode", snapshot.aircon.operation_mode),
                                    ("air_volume", snapshot.aircon.air_volume),

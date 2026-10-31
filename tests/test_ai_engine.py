@@ -29,6 +29,17 @@ async def test_rules(temp, humidity, si, field, value):
     assert getattr(result.commands, field) == value
 
 
+@pytest.mark.parametrize("temp,humidity,expected", [
+    (29, 60, {"mode": "cool", "target_temperature": 27, "air_direction": None}),  # hot: leave auto for cool 27
+    (23, 50, {"target_temperature": None, "air_volume": "low", "air_direction": None}),  # cold: no reference
+])
+async def test_rules_in_auto_mode_without_setting(temp, humidity, expected):
+    s = snapshot(temp, humidity)
+    s.aircon.operation_mode, s.aircon.target_temperature, s.aircon.air_direction = "auto", None, None
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s)
+    assert {k: getattr(result.commands, k) for k in expected} == expected
+
+
 async def test_stable():
     result = await GeminiDecisionEngine(api_key="").evaluate_climate(snapshot())
     assert not result.should_change

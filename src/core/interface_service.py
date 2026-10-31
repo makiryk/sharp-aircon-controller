@@ -95,6 +95,8 @@ class InterfaceService:
             snapshot = await self.controller.aggregator.collect_snapshot()
             if command.air_purifier_airflow and not snapshot.air_purifier:
                 raise ValueError("空気清浄機が見つかりません")
+            if command.air_direction and snapshot.aircon.air_direction is None:
+                raise ValueError("このエアコンは風向の設定に対応していません")
             values = dict(power=command.power, mode=command.mode, temp=target,
                           volume=command.air_volume, direction=command.air_direction)
             if any(v is not None for v in values.values()):

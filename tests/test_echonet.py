@@ -95,7 +95,7 @@ def test_get_sna_from_real_sharp_units():
                                            0xA4: b"", 0xBB: b"\x1a", 0xBE: b"\x12"}, seoj=AIRCON)
     with patch("socket.socket", return_value=udp_socket([(aircon, ("192.0.2.1", 3610))])):
         state = EchonetClient().get_aircon_state("192.0.2.1")
-    assert (state.operation_mode, state.target_temperature, state.air_direction) == ("auto", None, "auto")
+    assert (state.operation_mode, state.target_temperature, state.air_direction) == ("auto", None, None)
     assert (state.internal_temperature, state.outdoor_temperature) == (26, 18)
     purifier = encode_packet(2, SEOJ, 0x52, {0x80: b"\x30", 0xA0: b"\x41", 0xBA: b"", 0xBB: b"", 0xC1: b""},
                              seoj=AIR_PURIFIER)

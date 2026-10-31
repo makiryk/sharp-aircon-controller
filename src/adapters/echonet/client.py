@@ -165,7 +165,7 @@ class EchonetClient:
         target = _value(p, 0xB3, optional=True)
         return AirconState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xB0, MODES),
                            target if target is not None and 0 <= target <= 50 else None,
-                           _value(p, 0xA0, VOLUMES), _value(p, 0xA4, DIRECTIONS, optional=True) or "auto",
+                           _value(p, 0xA0, VOLUMES), _value(p, 0xA4, DIRECTIONS, optional=True),
                            _value(p, 0xBB, signed=True), _value(p, 0xBE, signed=True, optional=True), ip)
 
     def set_aircon_state(self, ip, power=None, mode=None, temp=None, volume=None, direction=None):

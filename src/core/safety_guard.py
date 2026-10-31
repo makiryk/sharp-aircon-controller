@@ -30,19 +30,32 @@ class SafetyGuard:
         command = result.commands
         mode = command.mode if command.mode not in (None, "keep") else current_aircon.operation_mode
         target = command.target_temperature
+        current = current_aircon.target_temperature
         if target is not None:
-            current = current_aircon.target_temperature
-            if not math.isfinite(current):
+            bounds = self.heat_temp_range if mode == "heat" else self.cool_temp_range
+            if current is None:
+                # No reference for a ±1℃ step (e.g. auto mode reports B3 as undefined). Only an explicit
+                # switch to cool/heat may carry an absolute setting, clamped to the safe range.
+                if command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode:
+                    target = min(max(target, bounds[0]), bounds[1])
+                    if target != command.target_temperature:
+                        result.reasoning += "。設定温度を安全範囲に補正しました"
+                else:
+                    target = None
+                    result.reasoning += "。現在の設定温度が不明（自動運転など）のため温度は変更しません"
+            elif not math.isfinite(current):
                 result.should_change = False
                 result.reasoning += "。現在の設定温度が無効です"
                 return result
-            bounds = self.heat_temp_range if mode == "heat" else self.cool_temp_range
-            target = min(max(target, bounds[0]), bounds[1])
-            # Hard limits take priority when the current setting is already unsafe.
-            target = min(max(min(max(target, current - 1), current + 1), bounds[0]), bounds[1])
-            if target != command.target_temperature:
-                result.reasoning += "。設定温度を安全範囲・段階的変更に補正しました"
+            else:
+                target = min(max(target, bounds[0]), bounds[1])
+                # Hard limits take priority when the current setting is already unsafe.
+                target = min(max(min(max(target, current - 1), current + 1), bounds[0]), bounds[1])
+                if target != command.target_temperature:
+                    result.reasoning += "。設定温度を安全範囲・段階的変更に補正しました"
             command.target_temperature = target
+        if current_aircon.air_direction is None and command.air_direction is not None:
+            command.air_direction = None  # the unit does not support A4; sending it rejects the whole write
         for field, value in (("power", "on" if current_aircon.is_on else "off"),
                              ("mode", current_aircon.operation_mode),
                              ("air_volume", current_aircon.air_volume),
@@ -51,7 +64,7 @@ class SafetyGuard:
                 setattr(command, field, None)
         if command.air_purifier_airflow == "keep":
             command.air_purifier_airflow = None
-        if target is not None and abs(target - current_aircon.target_temperature) <= self.deadband_temp:
+        if target is not None and current is not None and abs(target - current) <= self.deadband_temp:
             command.target_temperature = None
         if not any(v is not None for v in command.model_dump().values()):
             result.should_change = False

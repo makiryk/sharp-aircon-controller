@@ -34,7 +34,8 @@ class AutoAirconController:
             target = decision.commands.target_temperature
             if target is not None and math.isfinite(target):
                 current = snapshot.aircon.target_temperature
-                decision.commands.target_temperature = math.floor(target) if target > current else math.ceil(target)
+                decision.commands.target_temperature = (round(target) if current is None
+                    else math.floor(target) if target > current else math.ceil(target))
             if decision.commands.air_direction == "upper":
                 decision.commands.air_direction = "horizontal"
             decision = self.safety_guard.filter_decision(decision, snapshot.aircon, self.last_change_time, force)
