@@ -1,170 +1,82 @@
-# クラウド常時稼働ガイド（OCI Always Free ＋ Tailscale 構築手順書）
+# クラウド常時稼働ガイド（OCI Always Free ＋ ヤマハ RTX の IPsec）
 
 プロジェクト: `sharp-aircon-controller`  
-版数: 1.0.0  
-作成日: 2026-10-31  
+版数: 2.0.0（2026-11-01 実構成に合わせて改訂。1.0.0 は Tailscale サブネットルーター前提）
 
 ---
 
-## 1. 全体概要
+## 1. 全体構成
 
-自宅のPCの電源を落としても、クラウド上の無料VM（Oracle Cloud Always Free）が24時間365日体制で室温・湿度を監視し、AI自動最適化ループを実行し続けます。
-
-自宅に導入済みの **Tailscale** を活用することで、クラウドサーバーと自宅LANを安全な仮想プライベートトンネル（暗号化L3メッシュ）で直結し、**クラウドから自宅エアコン・空気清浄機のローカルIP（`192.168.x.x`）へ直接 ECHONET Lite（UDP 3610）通信を送受信**します。
+自宅の PC を切っても、OCI の無料 VM が室温・湿度を監視し、エアコンを自動運転し続ける。VM と自宅 LAN は、自宅のヤマハ RTX と VM の間の **IPsec（IKEv2）** で直結し、VM から自宅のエアコンへ ECHONET Lite（UDP 3610）を送る。Web UI は VM の **Tailscale** 経由でだけ見る（インターネットには公開しない）。
 
 ```
-[ OCI Always Free VM (Ubuntu / 完全無料) ]
-  ・Tailscale (自宅Tailnetに参加)
-  ・Docker Compose (Web UI + 自動監視デーモンが常時自動稼働)
-      │
-      │ 【Tailscale 暗号化メッシュトンネル】
-      ▼
-[ 自宅 LAN (192.168.1.0/24) ]
-  ・Tailscale サブネットルーター（自宅PC / ラズパイ / 常時稼働機）
-  ・SHARP エアコン (192.168.1.50)  <── [ローカル ECHONET Lite UDP 制御]
-  ・SHARP 空気清浄機 (192.168.1.51) <── [温湿度・風量制御]
-  ・SwitchBot 温湿度計 & Hub
+[ OCI VM（Ubuntu 24.04、固定の公開 IP）]
+  ・Docker: Web UI と自動運転を 1 プロセスで常駐（restart: always）
+  ・strongSwan: 自宅の RTX からの IPsec を受ける（VM の私設 IP /32 ⇔ 192.168.0.0/16）
+  ・Tailscale: Web UI の閲覧用（自宅の DNS・経路は受け取らない）
+        │ IPsec（RTX から VM の固定 IP へ接続するので、自宅の IP が変わってもよい）
+        ▼
+[ 自宅 LAN 192.168.0.0/16 ]
+  ・ヤマハ RTX830（IPsec の相手）
+  ・SHARP エアコン 2 台、空気清浄機 1 台（ECHONET Lite）
+  ・SwitchBot Hub 2 ×2（温湿度。クラウド API 経由で読む）
 ```
+
+Tailscale のサブネットルーター（自宅の常時稼働機で `--advertise-routes`）でも同じことができる。常時稼働機がある場合の別案として、2.4 節の IPsec の代わりに使ってよい。
 
 ---
 
-## 2. 構築手順（5ステップ）
+## 2. 構築手順
 
-### Step 1: OCI Always Free インスタンスの作成
+### 2.1 OCI のネットワークと VM（`deploy/oci/create_infra.py`）
+1. OCI CLI を短いパスの venv に入れる（`%USERPROFILE%` 配下はパスが長すぎて失敗する）: `python -m venv C:\oci` → `C:\oci\Scripts\python -m pip install oci-cli`
+2. `C:\oci\Scripts\oci session authenticate --region ap-tokyo-1` でブラウザからログインし、API キーを登録して `~/.oci/config` を API キー方式にする。
+3. `C:\oci\Scripts\python deploy/oci/create_infra.py` を実行する。何度実行してもよい。
+   - VCN `10.0.0.0/16`、公開サブネット、セキュリティリスト（22/tcp、500・4500/udp だけ）、予約済み公開 IP を作る。
+   - VM は A1.Flex（2 OCPU・12GB）を試し、容量不足が続けば E2.1.Micro（1GB）に切り替える。結果は `deploy/secrets/oci_state.json`。
 
-1. **Oracle Cloud にサインイン**:
-   - [Oracle Cloud コンソール](https://cloud.oracle.com/) にログインします。
-2. **コンピュート・インスタンスの作成**:
-   - ナビゲーションメニュー > [コンピュート] > [インスタンス] > **[インスタンスの作成]** をクリック。
-   - **イメージ**: `Canonical Ubuntu 24.04` または `22.04 Minimal`
-   - **シェイプ**:
-     - 推奨: `Ampere (ARM)` - 1〜2 OCPU / 6〜12GB RAM（Always Free対象、広大なメモリで快適）
-     - または: `VM.Standard.E2.1.Micro (AMD)` - 1 OCPU / 1GB RAM（Always Free対象）
-   - **SSHキー**: ご自身の公開鍵を保存・登録します。
-   - [作成] をクリックして、数分でインスタンスが起動します。
+### 2.2 VM の初期設定（`deploy/vm_setup.sh`）
+`scp deploy/vm_setup.sh <VM>:/tmp/ && ssh <VM> sudo bash /tmp/vm_setup.sh` で、Docker、strongSwan、Tailscale、スワップ（メモリ 2GB 未満のとき）、iptables（IKE・ESP の許可）を入れる。そのあと `sudo tailscale up` でログインする。
+- **Tailscale の DNS は受け取らない**（スクリプトが `--accept-dns=false` にする）。自宅の DNS（Pi-hole など）が落ちると、VM の名前解決が全部止まるため。
+- **経路も受け取らない**（`--accept-routes` を付けない）。自宅 LAN へは IPsec で行く。
+- Tailscale の管理画面で、VM の **Disable key expiry** を設定しておく（鍵が切れると外から見られなくなる）。
 
----
+### 2.3 アプリの配備
+1. リポジトリは private なので、VM に GitHub の認証情報を置かず、手元から送る: `git archive HEAD` の tar を scp して展開する。
+2. `.env`（`.env.example` を参照）: `GEMINI_API_KEY`、`GEMINI_MODEL`、`SWITCHBOT_TOKEN`、`SWITCHBOT_SECRET`。権限は 600。
+3. `data/layout.json`: 機器ごとに `ip_address`（エアコン・空清）か `device_id`（SwitchBot）と、部屋を表す `zone` を書く。各エアコンは同じ `zone` のセンサーで判断する。
+4. `sudo docker compose up -d --build`。Web UI と自動運転（`AUTO_TUNE_INTERVAL_MINUTES`、既定 10 分）が 1 プロセスで起動する。
 
-### Step 2: Tailscale による自宅LANとの接続
-
-#### 2.1 自宅側のTailscaleマシンで「サブネットルーター」を有効化
-自宅LAN内のマシン（常時起動しているPC、ラズパイ、NAS、またはHome Assistantなど）で、自宅のローカルサブネット（例: `192.168.1.0/24`）をTailscaleに広報（Advertise）します。
-
-```bash
-# 自宅のTailscaleマシンで実行（IP範囲はご自宅のルーターに合わせて調整）
-sudo tailscale up --advertise-routes=192.168.1.0/24
-```
-- Tailscale の管理画面（[admin.tailscale.com](https://login.tailscale.com/admin/machines)）で対象マシンの `...` メニューから **[Edit route settings]** を開き、広報したサブネットにチェックを入れて承認（Approve）します。
-
-#### 2.2 OCI クラウドサーバーに Tailscale をインストール
-OCI の Ubuntu インスタンスに SSH 接続し、Tailscale を導入します。
-
-```bash
-# Tailscale のワンライナーインストール
-curl -fsSL https://tailscale.com/install.sh | sh
-
-# Tailscale にログインして自宅Tailnetに参加
-sudo tailscale up --accept-routes
-```
-- ターミナルに表示される認証URLをブラウザで開き、ご自身のTailscaleアカウントで認証します。
-- `--accept-routes` オプションにより、自宅マシンの広報したサブネット（`192.168.1.0/24`）へのルーティングが自動適用されます。
-
-#### 2.3 疎通確認（重要）
-OCI の VM から、自宅のエアコンのローカルIPへ疎通できるかテストします。
-
-```bash
-# 自宅のエアコンのIPへ ping（応答があれば接続成功！）
-ping -c 3 192.168.1.50
-```
+### 2.4 IPsec（自宅の RTX ⇔ VM）
+- VM 側: `deploy/strongswan/home.conf.tmpl` の `@@...@@` を埋めて `/etc/swanctl/conf.d/home.conf` に置き、`swanctl --load-all`。PSK は `deploy/secrets/`（git の管理外）に置く。
+- RTX 側: トンネルを1つ足し、VM の公開 IP を相手に IKEv2・NAT トラバーサル・DPD で接続し、`10.0.0.0/24` への経路をトンネルに向ける。
+- **設定の投入は、管理者パスワードを AI に渡さずに済む手段で行う**（RTX830 は SSH での昇格に管理者パスワードが要る）。投入前に現在の設定を保存し、差分を確認してから入れる。
+- 確認: VM で `swanctl --list-sas`（ESTABLISHED と INSTALLED）、`ping 192.168.0.1`。
 
 ---
 
-### Step 3: OCI サーバーへの Docker 導入
+## 3. 運用
 
-```bash
-# Docker の公式インストールスクリプト
-curl -fsSL https://get.docker.com | sh
-sudo usermod -aG docker $USER
+| やること | コマンド・場所 |
+|---|---|
+| 画面を見る | Tailscale につないだ端末で `http://<VM の 100.x>:8000` |
+| ログ | `sudo docker compose logs -f` |
+| 再起動・停止 | `sudo docker compose restart` ／ `sudo docker compose down` |
+| 1 回だけ診断 | `sudo docker compose exec sharp-aircon-controller python -m src.cli eval` |
+| 機器の探索（自宅 LAN の PC で） | `EchonetClient().discover_devices()`（マルチキャストは IPsec を通らない） |
 
-# 再ログインしてグループ反映
-exit
-# （再度 SSH 接続）
-```
+### 3.1 動作の決まり
+- **エアコンごとに判断・制御する。** 変更の間隔（既定 15 分）、温度の段階変更（±1℃）、安全範囲（冷房 24〜28.5℃、暖房 19〜24℃）は台ごとに守る。空気清浄機の変更間隔はエアコンと別。
+- **手動操作は利用者の上書き。** 画面・MCP からの操作は自動運転の段階変更と間隔を通らず、18〜30℃の整数だけを受け付ける。エアコンが複数あるときは `device_id` で対象を指定する。
+- **最新の状態が取れない機器には書き込まない**（取得に失敗してキャッシュから補った値は表示・判断の参考にだけ使う）。
+- **自動運転中（設定温度が未定義）のエアコンの温度は変えない。** 冷房・暖房へ明示的に切り替えるときだけ、安全範囲内の温度を設定する。風向に未対応の機種には風向を送らない。
+- 画面の状態は 60 秒ごとに更新する（SwitchBot API の 1 日 10,000 回の上限を守るため）。
 
----
+### 3.2 外部 API の無料枠
+- Gemini: `gemini-3.5-flash-lite` は 1 日 500 回（エアコン 2 台×10 分で約 288 回）。上限に達すると、その日は内蔵のルールで判断する。請求先のないプロジェクトのキーなので課金はされない。
+- SwitchBot: 1 日 10,000 回。自動運転（ハブ 2 台×10 分）と画面（60 秒ごと）で合わせて 3,000 回程度。
 
-### Step 4: sharp-aircon-controller の配備と常時起動
-
-#### 4.1 コードの配置
-OCI サーバー上に本リポジトリを展開します。
-
-```bash
-git clone https://github.com/makiryk/sharp-aircon-controller.git
-cd sharp-aircon-controller
-```
-*(プライベートリポジトリの場合は、ローカルPCから `scp` または `rsync` で転送しても構いません)*
-
-#### 4.2 設定ファイル（`.env`）の作成
-```bash
-cp .env.example .env
-nano .env
-```
-以下を設定します：
-```ini
-# Gemini API Key
-GEMINI_API_KEY=AIzaSy...
-
-# SwitchBot 認証情報
-SWITCHBOT_TOKEN=xxxxxxxxxxxx
-SWITCHBOT_SECRET=xxxxxxxxxxxx
-
-# 自宅のエアコン・空気清浄機のローカルIP
-SHARP_AIRCON_IP=192.168.1.50
-SHARP_AIR_PURIFIER_IP=192.168.1.51
-
-# 運用設定
-WEB_HOST=0.0.0.0
-WEB_PORT=8000
-AUTO_TUNE_INTERVAL_MINUTES=10
-MOCK_MODE=false
-```
-
-#### 4.3 コンテナのビルド ＆ バックグラウンド起動
-```bash
-# コンテナをビルドして常時起動デーモンとして開始
-docker compose up -d --build
-```
-
-- これで完了です！
-- `restart: always` が設定されているため、OCI VM が再起動しても自動でコンテナが立ち上がり、10分おきの自動運転ループとWeb UIが永続稼働します。
-
----
-
-### Step 5: 外出先からフロアマップ Web UI を見る方法
-
-Tailscale のおかげで、**外部に危険なポート開放（8000番）をする必要は一切ありません**。
-
-1. **スマートフォンやノートPCに Tailscale アプリをインストール**して、自宅と同じアカウントでログインします。
-2. OCI サーバーの **Tailscale IP**（例: `100.x.y.z`）を確認します：
-   ```bash
-   tailscale ip -4
-   ```
-3. 外出先のスマホやPCのブラウザから、**`http://100.x.y.z:8000`** を開くだけで、暗号化通信で安全にルンバ風フロアマップ画面にアクセスできます！
-
----
-
-## 3. 運用・管理コマンド
-
-```bash
-# 稼働ステータスとログをリアルタイム確認
-docker compose logs -f
-
-# コンテナの再起動
-docker compose restart
-
-# 一時停止
-docker compose down
-
-# コンテナ内でワンショットAI診断を実行してみる
-docker compose exec sharp-aircon-controller python -m src.cli eval
-```
+### 3.3 機器について分かっていること（2026-10-31 実測）
+- SHARP の機器は、要求の送信元ポートではなく **UDP 3610 番に応答を返す**。クライアントは 3610 番を使って送受信する（同じホストで 3610 を使う別のプログラムと併用しない）。
+- エアコン（AC-R56ATC、AC-R22AW）は風向（A4）に未対応。自動運転中は設定温度（B3）が未定義（0xFD）。
+- 空気清浄機は温度・湿度・汚れ（BA/BB/C1）に未対応。温湿度は SwitchBot Hub 2 で測る。

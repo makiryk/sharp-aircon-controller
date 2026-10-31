@@ -1,6 +1,7 @@
 #!/bin/bash
 # OCI の Ubuntu 24.04 VM を sharp-aircon-controller 用に整える（何度実行してもよい）。
-# 使い方: ssh oci-aircon 'sudo bash -s' < deploy/vm_setup.sh
+# 使い方: scp deploy/vm_setup.sh oci-aircon:/tmp/ && ssh oci-aircon sudo bash /tmp/vm_setup.sh
+#（Windows の PowerShell からパイプで渡すと改行が CRLF になって壊れるため、ファイルで送る）
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 LOGIN_USER="${SUDO_USER:-ubuntu}"
