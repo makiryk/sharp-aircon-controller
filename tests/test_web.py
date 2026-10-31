@@ -102,6 +102,26 @@ def test_device_failure_and_sensor_failure(web):
     assert client.post("/api/ai/tune").status_code == 503
 
 
+def test_status_is_cached_to_protect_the_switchbot_quota(web):
+    client, controller = web
+    original = controller.aggregator.collect_snapshot
+    controller.aggregator.collect_snapshot = AsyncMock(wraps=original)
+    for _ in range(3):  # the UI polls every 3 s
+        assert client.get("/api/status").status_code == 200
+    assert controller.aggregator.collect_snapshot.await_count == 1
+    assert client.post("/api/aircon/control", json={"power": "off"}).status_code == 200
+    client.get("/api/status")  # a write invalidates the cache
+    assert controller.aggregator.collect_snapshot.await_count == 3  # control itself collects once too
+
+
+def test_failed_status_is_cached_too(web):
+    client, controller = web
+    controller.aggregator.collect_snapshot = AsyncMock(side_effect=RuntimeError("offline"))
+    assert client.get("/api/status").status_code == 503
+    assert client.get("/api/status").status_code == 503
+    assert controller.aggregator.collect_snapshot.await_count == 1
+
+
 def test_auto_tune_loop_runs_inside_the_web_process(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
     controller = build_interface_controller(mock_mode=True)

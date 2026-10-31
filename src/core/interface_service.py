@@ -1,6 +1,7 @@
 """Shared application operations for the HTTP and MCP interfaces."""
 import asyncio
 import math
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -36,14 +37,30 @@ def build_interface_controller(mock_mode=False):
 
 
 class InterfaceService:
+    # The UI polls every 3 s; collecting each time would spend ~57,600 SwitchBot calls a day per open
+    # browser (limit 10,000/day) and repeat device timeouts. Reuse a result (or failure) this long.
+    STATUS_TTL_SECONDS = 60
+
     def __init__(self, controller):
         self.controller = controller
+        self._status_cache = None  # (monotonic time, snapshot or exception)
+
+    def invalidate_status(self):
+        self._status_cache = None
 
     async def status(self):
         async with self.controller._lock:
-            snapshot = await self.controller.aggregator.collect_snapshot()
-            self.controller.last_snapshot = snapshot
-            return {"snapshot": snapshot, "decision": self.controller.last_decision,
+            cached = self._status_cache
+            if cached is None or time.monotonic() - cached[0] >= self.STATUS_TTL_SECONDS:
+                try:
+                    result = await self.controller.aggregator.collect_snapshot()
+                except (RuntimeError, OSError) as exc:
+                    result = exc
+                self._status_cache = cached = (time.monotonic(), result)
+            if isinstance(cached[1], Exception):
+                raise cached[1]
+            self.controller.last_snapshot = cached[1]
+            return {"snapshot": cached[1], "decision": self.controller.last_decision,
                     "decisions": dict(self.controller.last_decisions)}
 
     def _select_aircon(self, snapshot, device_id):
@@ -95,6 +112,7 @@ class InterfaceService:
                 temporary.unlink(missing_ok=True)
             self.controller.aggregator.layout = layout
             self.controller.last_snapshot = None
+            self.invalidate_status()
         return layout
 
     async def control(self, command: AirconControlCommand, device_id: Optional[str] = None):
@@ -137,11 +155,15 @@ class InterfaceService:
                     raise RuntimeError("空気清浄機が設定を拒否しました")
                 self.controller.record_change(purifier_key(snapshot.air_purifier))
             self.controller.last_snapshot = None
+            self.invalidate_status()
         return {"success": True, "message": "設定を反映しました", "commands_applied": command,
                 "device_id": aircon.device_id if aircon else None}
 
     async def tune(self, force=False):
-        results = await self.controller.run_all(force=force)
+        try:
+            results = await self.controller.run_all(force=force)
+        finally:
+            self.invalidate_status()
         units = [{"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
                   "executed": d.should_change, "reasoning": d.reasoning, "user_message": d.user_message_ja,
                   "commands_applied": d.commands if d.should_change else None} for s, d in results]
