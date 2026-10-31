@@ -1,0 +1,64 @@
+"""Validate and bound every command, including forced commands."""
+import math
+from datetime import datetime
+from src.core.ai_engine import validate_commands
+from src.domain.aircon import AIControlDecision
+from src.domain.climate import AirconState
+
+
+class SafetyGuard:
+    def __init__(self, min_change_interval_seconds=900, cool_temp_range=(24.0, 28.5),
+                 heat_temp_range=(19.0, 24.0), deadband_temp=0.3):
+        if min_change_interval_seconds < 0 or deadband_temp < 0:
+            raise ValueError("Invalid safety settings")
+        for bounds in (cool_temp_range, heat_temp_range):
+            if len(bounds) != 2 or not all(math.isfinite(v) for v in bounds) or bounds[0] > bounds[1]:
+                raise ValueError("Invalid temperature range")
+        self.min_change_interval_seconds = min_change_interval_seconds
+        self.cool_temp_range, self.heat_temp_range = cool_temp_range, heat_temp_range
+        self.deadband_temp = deadband_temp
+
+    def filter_decision(self, decision: AIControlDecision, current_aircon: AirconState,
+                        last_change_time, force=False) -> AIControlDecision:
+        result = decision.model_copy(deep=True)
+        try:
+            validate_commands(result.commands)
+        except ValueError:
+            result.should_change = False
+            result.reasoning += "。無効なコマンドを拒否しました"
+            return result
+        command = result.commands
+        mode = command.mode if command.mode not in (None, "keep") else current_aircon.operation_mode
+        target = command.target_temperature
+        if target is not None:
+            current = current_aircon.target_temperature
+            if not math.isfinite(current):
+                result.should_change = False
+                result.reasoning += "。現在の設定温度が無効です"
+                return result
+            bounds = self.heat_temp_range if mode == "heat" else self.cool_temp_range
+            target = min(max(target, bounds[0]), bounds[1])
+            # Hard limits take priority when the current setting is already unsafe.
+            target = min(max(min(max(target, current - 1), current + 1), bounds[0]), bounds[1])
+            if target != command.target_temperature:
+                result.reasoning += "。設定温度を安全範囲・段階的変更に補正しました"
+            command.target_temperature = target
+        for field, value in (("power", "on" if current_aircon.is_on else "off"),
+                             ("mode", current_aircon.operation_mode),
+                             ("air_volume", current_aircon.air_volume),
+                             ("air_direction", current_aircon.air_direction)):
+            if getattr(command, field) in (value, "keep"):
+                setattr(command, field, None)
+        if command.air_purifier_airflow == "keep":
+            command.air_purifier_airflow = None
+        if target is not None and abs(target - current_aircon.target_temperature) <= self.deadband_temp:
+            command.target_temperature = None
+        if not any(v is not None for v in command.model_dump().values()):
+            result.should_change = False
+            result.reasoning += "。デッドバンド内または変更不要です"
+        if not force and last_change_time is not None:
+            elapsed = (datetime.now(last_change_time.tzinfo) - last_change_time).total_seconds()
+            if elapsed < self.min_change_interval_seconds:
+                result.should_change = False
+                result.reasoning += "。チャタリング防止インターバル待機中"
+        return result

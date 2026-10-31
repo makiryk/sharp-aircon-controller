@@ -158,6 +158,14 @@ class EchonetClient:
         result = self._request(ip, AIRCON, 0x61, p)
         return all(data == b"" for data in result.values())
 
+    def set_air_purifier_state(self, ip, volume=None):
+        if volume not in ("auto", "low", "med", "high"):
+            raise ValueError("Unsupported air purifier volume")
+        if self.mock_mode:
+            return True
+        result = self._request(ip, AIR_PURIFIER, 0x61, {0xA0: bytes([VOLUMES[volume]])})
+        return all(data == b"" for data in result.values())
+
     def get_air_purifier_state(self, ip):
         if self.mock_mode:
             return AirPurifierState(True, "auto", 24, 55, "clean", ip)

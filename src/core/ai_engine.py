@@ -1,0 +1,122 @@
+"""Gemini JSON inference with deterministic spatial comfort fallback."""
+import json
+import logging
+import math
+from dataclasses import asdict
+from statistics import mean
+from typing import Optional
+import httpx
+from src.config import settings
+from src.domain.aircon import AIControlDecision, AirconControlCommand
+from src.domain.climate import ClimateSpatialSnapshot, calculate_discomfort_index
+
+logger = logging.getLogger(__name__)
+SYSTEM_PROMPT = """あなたはスマート空調制御の空調工学専門AIです。
+複数センサーの温湿度・座標・床上高・人の定位置から快適・省エネ・安全な運転を選びます。
+天井温度トラップを回避します。吸込温度が高くても居住域が24〜26℃、DI<72なら冷房設定を絶対に下げず、水平/上向きの微風や空気清浄機で循環させます。
+湿度管理を最優先とし、25℃前後で湿度60%超なら過冷却せず弱冷房除湿を選びます。
+is_human_pointの場所へ冷房の強風を直撃させず、風向をそらすか微風を選びます。
+変更は原則±0.5〜1.0℃とし、安定時は現状維持します。
+暖房時は冷房と区別し、足元に温風を届けます。
+指定JSONスキーマに従い、reasoningに指標に基づく判断理由、user_message_jaに簡潔な日本語説明を含めます。"""
+
+ALLOWED = {
+    "power": {"on", "off", "keep"},
+    "mode": {"cool", "heat", "dry", "fan", "auto", "keep"},
+    "air_volume": {"auto", "low", "med", "high", "silent", "keep"},
+    "air_direction": {"auto", "horizontal", "upper", "lower", "keep"},
+    "air_purifier_airflow": {"auto", "low", "med", "high", "keep"},
+}
+
+def validate_commands(command):
+    for field, allowed in ALLOWED.items():
+        value = getattr(command, field)
+        if value is not None and value not in allowed:
+            raise ValueError(f"Invalid {field}")
+    if command.target_temperature is not None and not math.isfinite(command.target_temperature):
+        raise ValueError("Non-finite temperature")
+
+
+class GeminiDecisionEngine:
+    def __init__(self, api_key: Optional[str] = None, mock_mode: bool = False,
+                 model_name: str = "gemini-2.5-flash"):
+        self.api_key = settings.gemini_api_key if api_key is None else api_key
+        self.mock_mode, self.model_name = mock_mode, model_name
+
+    async def evaluate_climate(self, snapshot: ClimateSpatialSnapshot,
+                               user_preference: Optional[dict] = None) -> AIControlDecision:
+        if self.api_key and not self.mock_mode:
+            try:
+                return await self._request(snapshot, user_preference)
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+                logger.warning("Gemini推論に失敗したためルールベース推論を使用します")
+        return self._fallback(snapshot)
+
+    async def _request(self, snapshot, user_preference):
+        properties = {name: {"type": "string", "enum": sorted(values)} for name, values in ALLOWED.items()}
+        properties["target_temperature"] = {"type": "number", "minimum": 18, "maximum": 30}
+        schema = {"type": "object", "properties": {
+            "should_change": {"type": "boolean"},
+            "commands": {"type": "object", "properties": properties,
+                         "required": ["power", "mode", "target_temperature", "air_volume", "air_direction"]},
+            "reasoning": {"type": "string"}, "user_message_ja": {"type": "string"}},
+            "required": ["should_change", "commands", "reasoning", "user_message_ja"]}
+        payload = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                   "contents": [{"parts": [{"text": json.dumps({"snapshot": asdict(snapshot),
+                     "user_preference": user_preference or {}}, default=str, ensure_ascii=False)}]}],
+                   "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent",
+                headers={"x-goog-api-key": self.api_key}, json=payload)
+            response.raise_for_status()
+        parts = response.json()["candidates"][0]["content"]["parts"]
+        decision = AIControlDecision.model_validate_json("".join(p.get("text", "") for p in parts), strict=True)
+        validate_commands(decision.commands)
+        return decision
+
+    def _fallback(self, snapshot):
+        human = [s for s in snapshot.sensors if s.is_human_point]
+        t = mean(s.temperature for s in human) if human else snapshot.human_zone_temp
+        h = mean(s.humidity for s in human) if human else snapshot.human_zone_humidity
+        di = calculate_discomfort_index(t, h)
+        command = AirconControlCommand()
+        reasons = [f"居住域{t:.1f}℃、湿度{h:.1f}%、DI={di:.1f}、SI={snapshot.vertical_temp_diff:.1f}℃"]
+        if not all(math.isfinite(v) for v in (t, h, di, snapshot.vertical_temp_diff)) or not 0 < h <= 100 or not human and t == 0:
+            reasons.append("有効な居住域データがないため現状維持")
+        elif not snapshot.aircon.is_on:
+            reasons.append("停止中の機器は自動起動しません")
+        else:
+            heating = snapshot.aircon.operation_mode == "heat"
+            if (t < 19 if heating else t < 24 or di < 68):
+                command.target_temperature = snapshot.aircon.target_temperature + 1
+                command.air_direction = "lower" if heating else "horizontal"
+                command.air_volume = "low"
+                reasons.append("居住域の冷えを検知し段階的に設定温度を上げます")
+            elif not heating and 24 <= t <= 26 and h > 60:
+                command.mode, command.air_volume, command.air_direction = "dry", "low", "horizontal"
+                reasons.append("適温・高湿度のため過冷却を避けて除湿します")
+            elif not heating and di > 72 and t > 26:
+                command.target_temperature = snapshot.aircon.target_temperature - 1
+                command.mode, command.air_volume, command.air_direction = "cool", "low", "horizontal"
+                reasons.append("居住域の暑さを段階的に緩和します")
+            else:
+                reasons.append("快適・安定域のため現状維持")
+            if snapshot.vertical_temp_diff > 2.5:
+                command.air_direction = "lower" if heating else "horizontal"
+                if snapshot.air_purifier and snapshot.air_purifier.is_on:
+                    command.air_purifier_airflow = "med"
+                reasons.append("成層化を検知し気流で攪拌します")
+            if heating and snapshot.vertical_temp_diff < -2:
+                command.air_direction = "lower"
+            # Already satisfied recommendations must not cause repeated writes.
+            for field, current in (("mode", snapshot.aircon.operation_mode),
+                                   ("air_volume", snapshot.aircon.air_volume),
+                                   ("air_direction", snapshot.aircon.air_direction),
+                                   ("target_temperature", snapshot.aircon.target_temperature)):
+                if getattr(command, field) == current:
+                    setattr(command, field, None)
+            if snapshot.air_purifier and command.air_purifier_airflow == snapshot.air_purifier.air_volume:
+                command.air_purifier_airflow = None
+        return AIControlDecision(should_change=any(v is not None for v in command.model_dump().values()),
+                                 commands=command, reasoning="。".join(reasons), user_message_ja=reasons[-1])
