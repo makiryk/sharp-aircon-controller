@@ -2,8 +2,10 @@
 import asyncio
 import logging
 import math
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from statistics import mean
+from typing import List
 from src.config import settings
 from src.domain.climate import ClimateSpatialSnapshot, SensorMetric, calculate_discomfort_index
 
@@ -63,12 +65,36 @@ class ClimateAggregator:
                 return (device, *cached[1:])
             return None
 
-    async def collect_snapshot(self) -> ClimateSpatialSnapshot:
+    async def _readings(self):
         readings = [r for r in await asyncio.gather(*(self._collect(d) for d in self.layout.devices)) if r]
-        aircons = [r[1] for r in readings if r[0].type == "sharp_aircon"]
-        purifiers = [r[1] for r in readings if r[0].type == "sharp_air_purifier"]
+        aircons = [replace(r[1], device_id=r[0].id, name=r[0].name) for r in readings if r[0].type == "sharp_aircon"]
         if not aircons:
             raise RuntimeError("No fresh aircon state available")
+        return readings, aircons
+
+    async def collect_snapshot(self) -> ClimateSpatialSnapshot:
+        """Whole-home view (all sensors); `aircon` is the first unit, `aircons` lists every unit."""
+        readings, aircons = await self._readings()
+        return self._build(readings, aircons[0], aircons, zone=None)
+
+    async def collect_snapshots(self) -> List[ClimateSpatialSnapshot]:
+        """One snapshot per aircon, each built from the sensors in that unit's zone."""
+        readings, aircons = await self._readings()
+        zones = {d.id: d.zone for d in self.layout.devices}
+        result = []
+        for aircon in aircons:
+            try:
+                result.append(self._build(readings, aircon, aircons, zone=zones.get(aircon.device_id)))
+            except RuntimeError as exc:
+                logger.warning("Aircon %s skipped: %s", aircon.device_id, exc)
+        if not result:
+            raise RuntimeError("No aircon has fresh sensor data in its zone")
+        return result
+
+    def _build(self, readings, aircon, aircons, zone) -> ClimateSpatialSnapshot:
+        if zone is not None:
+            readings = [r for r in readings if r[0].zone == zone]
+        purifiers = [r[1] for r in readings if r[0].type == "sharp_air_purifier"]
         humidity_sources = [r[3] for r in readings if r[3] is not None]
         if not humidity_sources:
             raise RuntimeError("No fresh humidity measurement available")
@@ -91,8 +117,10 @@ class ClimateAggregator:
         seating = [s.temperature for s in sensors if s.height_level == "seating"]
         ceiling = [s.temperature for s in sensors if s.height_level == "ceiling"]
         temp, humidity = mean(s.temperature for s in human), mean(s.humidity for s in human)
-        return ClimateSpatialSnapshot(timestamp=datetime.now(timezone.utc), sensors=sensors, aircon=aircons[0],
-            air_purifier=purifiers[0] if purifiers else None, outdoor_temperature=aircons[0].outdoor_temperature,
+        outdoor = next((a.outdoor_temperature for a in [aircon, *aircons] if a.outdoor_temperature is not None), None)
+        return ClimateSpatialSnapshot(timestamp=datetime.now(timezone.utc), sensors=sensors, aircon=aircon,
+            air_purifier=purifiers[0] if purifiers else None, outdoor_temperature=outdoor,
             temp_min=min(s.temperature for s in sensors), temp_max=max(s.temperature for s in sensors),
             vertical_temp_diff=mean(ceiling) - mean(seating) if ceiling and seating else 0.0,
-            human_zone_temp=temp, human_zone_humidity=humidity, human_zone_di=calculate_discomfort_index(temp, humidity))
+            human_zone_temp=temp, human_zone_humidity=humidity, human_zone_di=calculate_discomfort_index(temp, humidity),
+            aircons=aircons, zone=zone)

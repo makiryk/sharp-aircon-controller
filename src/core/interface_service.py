@@ -1,11 +1,12 @@
 """Shared application operations for the HTTP and MCP interfaces."""
 import asyncio
 import math
-from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from src.config import settings
 from src.core.ai_engine import validate_commands
+from src.core.scheduler import aircon_key, purifier_key
 from src.domain.aircon import AirconControlCommand
 from src.domain.layout import FloorMapLayout
 
@@ -42,7 +43,22 @@ class InterfaceService:
         async with self.controller._lock:
             snapshot = await self.controller.aggregator.collect_snapshot()
             self.controller.last_snapshot = snapshot
-            return {"snapshot": snapshot, "decision": self.controller.last_decision}
+            return {"snapshot": snapshot, "decision": self.controller.last_decision,
+                    "decisions": dict(self.controller.last_decisions)}
+
+    @staticmethod
+    def _select_aircon(snapshot, device_id):
+        """The unit addressed by device_id; may be omitted only when there is a single aircon."""
+        units = snapshot.aircons or [snapshot.aircon]
+        if device_id is None:
+            if len(units) > 1:
+                raise ValueError("エアコンが複数あります。device_id で対象を指定してください: "
+                                 + ", ".join(str(a.device_id) for a in units))
+            return units[0]
+        for unit in units:
+            if device_id in (unit.device_id, unit.ip_address):
+                return unit
+        raise ValueError(f"エアコン {device_id} が見つかりません")
 
     async def save_layout(self, layout: FloorMapLayout):
         room = layout.room
@@ -77,7 +93,7 @@ class InterfaceService:
             self.controller.last_snapshot = None
         return layout
 
-    async def control(self, command: AirconControlCommand):
+    async def control(self, command: AirconControlCommand, device_id: Optional[str] = None):
         # Validate all fields before the first device write.
         command = command.model_copy(deep=True)
         validate_commands(command)
@@ -95,28 +111,38 @@ class InterfaceService:
             snapshot = await self.controller.aggregator.collect_snapshot()
             if command.air_purifier_airflow and not snapshot.air_purifier:
                 raise ValueError("空気清浄機が見つかりません")
-            if command.air_direction and snapshot.aircon.air_direction is None:
-                raise ValueError("このエアコンは風向の設定に対応していません")
             values = dict(power=command.power, mode=command.mode, temp=target,
                           volume=command.air_volume, direction=command.air_direction)
+            aircon = None
             if any(v is not None for v in values.values()):
+                aircon = self._select_aircon(snapshot, device_id)
+                if command.air_direction and aircon.air_direction is None:
+                    raise ValueError("このエアコンは風向の設定に対応していません")
                 ok = await asyncio.to_thread(self.controller.echonet_client.set_aircon_state,
-                    snapshot.aircon.ip_address or settings.sharp_aircon_ip, **values)
+                    aircon.ip_address or settings.sharp_aircon_ip, **values)
                 if not ok:
                     raise RuntimeError("エアコンが設定を拒否しました")
-                self.controller.last_change_time = datetime.now(timezone.utc)
+                self.controller.record_change(aircon_key(aircon))
             if command.air_purifier_airflow:
                 ok = await asyncio.to_thread(self.controller.echonet_client.set_air_purifier_state,
                     snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip,
                     volume=command.air_purifier_airflow)
                 if not ok:
                     raise RuntimeError("空気清浄機が設定を拒否しました")
-                self.controller.last_change_time = datetime.now(timezone.utc)
+                self.controller.record_change(purifier_key(snapshot.air_purifier))
             self.controller.last_snapshot = None
-        return {"success": True, "message": "設定を反映しました", "commands_applied": command}
+        return {"success": True, "message": "設定を反映しました", "commands_applied": command,
+                "device_id": aircon.device_id if aircon else None}
 
     async def tune(self, force=False):
-        snapshot, decision = await self.controller.run_once(force=force)
-        return {"snapshot": snapshot, "decision": decision, "executed": decision.should_change,
-                "reasoning": decision.reasoning, "user_message": decision.user_message_ja,
-                "commands_applied": decision.commands if decision.should_change else None}
+        results = await self.controller.run_all(force=force)
+        units = [{"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
+                  "executed": d.should_change, "reasoning": d.reasoning, "user_message": d.user_message_ja,
+                  "commands_applied": d.commands if d.should_change else None} for s, d in results]
+        snapshot, decision = results[0]
+        # Top-level fields describe the first unit for single-aircon clients; `units` covers all of them.
+        return {"snapshot": snapshot, "decision": decision, "executed": any(u["executed"] for u in units),
+                "reasoning": decision.reasoning,
+                "user_message": " / ".join(f'{u["name"] or u["device_id"]}: {u["user_message"]}' for u in units)
+                if len(units) > 1 else decision.user_message_ja,
+                "commands_applied": decision.commands if decision.should_change else None, "units": units}

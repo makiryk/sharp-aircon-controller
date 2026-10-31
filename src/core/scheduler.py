@@ -3,81 +3,124 @@ import asyncio
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from src.config import settings
 from src.core.aggregator import ClimateAggregator
 from src.core.ai_engine import GeminiDecisionEngine
 from src.core.safety_guard import SafetyGuard
 from src.adapters.echonet.client import EchonetClient
-from src.domain.climate import ClimateSpatialSnapshot
+from src.domain.climate import AirconState, AirPurifierState, ClimateSpatialSnapshot
 from src.domain.aircon import AIControlDecision
 
 logger = logging.getLogger(__name__)
 
 
+def aircon_key(aircon: AirconState) -> str:
+    return aircon.device_id or aircon.ip_address or "aircon"
+
+
+def purifier_key(purifier: AirPurifierState) -> str:
+    return f"purifier:{purifier.ip_address or settings.sharp_air_purifier_ip}"
+
+
 class AutoAirconController:
+    """Each aircon is decided and written independently, with its own anti-chattering interval."""
+
     def __init__(self, aggregator: ClimateAggregator, ai_engine: GeminiDecisionEngine,
                  safety_guard: SafetyGuard, echonet_client: EchonetClient):
         self.aggregator, self.ai_engine = aggregator, ai_engine
         self.safety_guard, self.echonet_client = safety_guard, echonet_client
-        self.last_change_time = None
+        self.last_change_times: Dict[str, datetime] = {}
         self.last_snapshot = None
         self.last_decision = None
-        self._last_control_snapshot = None
+        self.last_decisions: Dict[str, AIControlDecision] = {}
+        self._last_control_snapshots: Dict[str, ClimateSpatialSnapshot] = {}
         self._lock = asyncio.Lock()
 
-    async def run_once(self, force=False, dry_run=False) -> Tuple[ClimateSpatialSnapshot, AIControlDecision]:
+    @property
+    def last_change_time(self) -> Optional[datetime]:
+        """Most recent write to any device (kept for callers that predate multiple units)."""
+        return max(self.last_change_times.values(), default=None)
+
+    def record_change(self, key: str):
+        self.last_change_times[key] = datetime.now(timezone.utc)
+
+    def _last_change_for(self, snapshot: ClimateSpatialSnapshot) -> Optional[datetime]:
+        times = [self.last_change_times.get(aircon_key(snapshot.aircon))]
+        if snapshot.air_purifier:
+            times.append(self.last_change_times.get(purifier_key(snapshot.air_purifier)))
+        return max((t for t in times if t is not None), default=None)
+
+    async def run_all(self, force=False, dry_run=False) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
         async with self._lock:
-            snapshot = await self.aggregator.collect_snapshot()
-            decision = await self.ai_engine.evaluate_climate(snapshot)
-            # B3 supports integer Celsius; round toward the present setting.
-            target = decision.commands.target_temperature
-            if target is not None and math.isfinite(target):
-                current = snapshot.aircon.target_temperature
-                decision.commands.target_temperature = (round(target) if current is None
-                    else math.floor(target) if target > current else math.ceil(target))
-            if decision.commands.air_direction == "upper":
-                decision.commands.air_direction = "horizontal"
-            decision = self.safety_guard.filter_decision(decision, snapshot.aircon, self.last_change_time, force)
-            previous = self._last_control_snapshot
-            if previous is not None and not force:
-                stable = (abs(snapshot.human_zone_temp - previous.human_zone_temp) <= self.safety_guard.deadband_temp
-                          and abs(snapshot.human_zone_di - previous.human_zone_di) <= 0.5)
-                temperature_only = (decision.commands.target_temperature is not None and all(
-                    value is None for key, value in decision.commands.model_dump().items()
-                    if key != "target_temperature"))
-                if stable and temperature_only:
-                    decision.should_change = False
-                    decision.reasoning += "。居住域の温度・DI変化がデッドバンド内のため現状維持"
-            if decision.commands.target_temperature is not None:
-                mode = decision.commands.mode or snapshot.aircon.operation_mode
-                bounds = self.safety_guard.heat_temp_range if mode == "heat" else self.safety_guard.cool_temp_range
-                decision.commands.target_temperature = max(math.ceil(bounds[0]), min(math.floor(bounds[1]),
-                    round(decision.commands.target_temperature)))
-            self.last_snapshot = snapshot
-            if not dry_run:
-                self._last_control_snapshot = snapshot
-            if decision.should_change and not dry_run:
-                command = decision.commands
-                airflow = command.air_purifier_airflow
-                if airflow and not snapshot.air_purifier:
-                    raise RuntimeError("Air purifier state unavailable")
-                ac_values = dict(power=command.power, mode=command.mode, temp=command.target_temperature,
-                                 volume=command.air_volume, direction=command.air_direction)
-                if any(v is not None for v in ac_values.values()):
-                    ok = await asyncio.to_thread(self.echonet_client.set_aircon_state,
-                        snapshot.aircon.ip_address or settings.sharp_aircon_ip, **ac_values)
-                    if not ok:
-                        raise RuntimeError("Aircon command rejected")
-                    self.last_change_time = datetime.now(timezone.utc)
-                if airflow:
-                    ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,
-                        snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip, volume=airflow)
-                    if not ok:
-                        raise RuntimeError("Air purifier command rejected")
-                    self.last_change_time = datetime.now(timezone.utc)
-            self.last_decision = decision
-            return snapshot, decision
+            snapshots = await self.aggregator.collect_snapshots()
+            results, errors = [], []
+            for snapshot in snapshots:
+                try:
+                    results.append((snapshot, await self._run_unit(snapshot, force, dry_run)))
+                except Exception as exc:  # one failing unit must not stop the others
+                    logger.warning("エアコン %s の制御に失敗: %s", aircon_key(snapshot.aircon), exc)
+                    errors.append(exc)
+            if results:
+                self.last_snapshot, self.last_decision = results[0]
+            if errors:
+                raise errors[0]
+            return results
+
+    async def run_once(self, force=False, dry_run=False) -> Tuple[ClimateSpatialSnapshot, AIControlDecision]:
+        """Run every unit; return the first unit's result (single-aircon compatible)."""
+        return (await self.run_all(force=force, dry_run=dry_run))[0]
+
+    async def _run_unit(self, snapshot: ClimateSpatialSnapshot, force: bool, dry_run: bool) -> AIControlDecision:
+        key = aircon_key(snapshot.aircon)
+        decision = await self.ai_engine.evaluate_climate(snapshot)
+        # B3 supports integer Celsius; round toward the present setting.
+        target = decision.commands.target_temperature
+        if target is not None and math.isfinite(target):
+            current = snapshot.aircon.target_temperature
+            decision.commands.target_temperature = (round(target) if current is None
+                else math.floor(target) if target > current else math.ceil(target))
+        if decision.commands.air_direction == "upper":
+            decision.commands.air_direction = "horizontal"
+        decision = self.safety_guard.filter_decision(decision, snapshot.aircon, self._last_change_for(snapshot), force)
+        previous = self._last_control_snapshots.get(key)
+        if previous is not None and not force:
+            stable = (abs(snapshot.human_zone_temp - previous.human_zone_temp) <= self.safety_guard.deadband_temp
+                      and abs(snapshot.human_zone_di - previous.human_zone_di) <= 0.5)
+            temperature_only = (decision.commands.target_temperature is not None and all(
+                value is None for name, value in decision.commands.model_dump().items()
+                if name != "target_temperature"))
+            if stable and temperature_only:
+                decision.should_change = False
+                decision.reasoning += "。居住域の温度・DI変化がデッドバンド内のため現状維持"
+        if decision.commands.target_temperature is not None:
+            mode = decision.commands.mode or snapshot.aircon.operation_mode
+            bounds = self.safety_guard.heat_temp_range if mode == "heat" else self.safety_guard.cool_temp_range
+            decision.commands.target_temperature = max(math.ceil(bounds[0]), min(math.floor(bounds[1]),
+                round(decision.commands.target_temperature)))
+        if not dry_run:
+            self._last_control_snapshots[key] = snapshot
+        if decision.should_change and not dry_run:
+            command = decision.commands
+            airflow = command.air_purifier_airflow
+            if airflow and not snapshot.air_purifier:
+                raise RuntimeError("Air purifier state unavailable")
+            ac_values = dict(power=command.power, mode=command.mode, temp=command.target_temperature,
+                             volume=command.air_volume, direction=command.air_direction)
+            if any(v is not None for v in ac_values.values()):
+                ok = await asyncio.to_thread(self.echonet_client.set_aircon_state,
+                    snapshot.aircon.ip_address or settings.sharp_aircon_ip, **ac_values)
+                if not ok:
+                    raise RuntimeError("Aircon command rejected")
+                self.record_change(key)
+            if airflow:
+                ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,
+                    snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip, volume=airflow)
+                if not ok:
+                    raise RuntimeError("Air purifier command rejected")
+                self.record_change(purifier_key(snapshot.air_purifier))
+        self.last_decisions[key] = decision
+        return decision
 
     async def start_loop(self, interval_minutes=10, stop_event: Optional[asyncio.Event] = None):
         if not math.isfinite(interval_minutes) or interval_minutes <= 0:
@@ -85,7 +128,7 @@ class AutoAirconController:
         stop_event = stop_event if stop_event is not None else asyncio.Event()
         while not stop_event.is_set():
             try:
-                await self.run_once()
+                await self.run_all()
             except Exception:
                 logger.exception("自動運転の実行に失敗しました。次回再試行します")
             try:

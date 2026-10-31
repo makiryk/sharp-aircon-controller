@@ -17,7 +17,7 @@ def controller():
     client = Mock(spec=EchonetClient)
     client.set_aircon_state.return_value = True
     client.set_air_purifier_state.return_value = True
-    return AutoAirconController(AsyncMock(collect_snapshot=AsyncMock(return_value=snapshot(23))),
+    return AutoAirconController(AsyncMock(collect_snapshots=AsyncMock(return_value=[snapshot(23)])),
         GeminiDecisionEngine(mock_mode=True), SafetyGuard(), client)
 
 
@@ -33,7 +33,7 @@ async def test_dry_run_integration():
     client.set_aircon_state.assert_not_called()
     assert ctl.last_change_time is None
     assert ctl.last_snapshot is snap
-    assert ctl._last_control_snapshot is None
+    assert ctl._last_control_snapshots == {}
 
 
 async def test_write_interval_force():
@@ -71,7 +71,7 @@ async def test_loop_stops_and_recovers():
         if calls == 1:
             raise RuntimeError("offline")
         stop.set()
-    ctl.run_once = once
+    ctl.run_all = once
     await asyncio.wait_for(ctl.start_loop(.0001, stop), timeout=1)
     assert calls == 2
 

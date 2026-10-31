@@ -50,8 +50,9 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
         return await service.status()
 
     @app.post("/api/aircon/control")
-    async def control(command: AirconControlCommand):
-        return await service.control(command)
+    async def control(command: AirconControlCommand, device_id: Optional[str] = None):
+        """device_id（クエリ）で対象のエアコンを指定する。1台だけなら省略できる。"""
+        return await service.control(command, device_id)
 
     @app.post("/api/ai/tune")
     async def tune():

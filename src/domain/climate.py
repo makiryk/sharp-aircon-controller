@@ -61,3 +61,5 @@ class ClimateSpatialSnapshot:
     human_zone_temp: float = 0.0        # 人の居場所の温度
     human_zone_humidity: float = 0.0    # 人の居場所の湿度
     human_zone_di: float = 0.0          # 人の居場所の不快指数
+    aircons: List[AirconState] = field(default_factory=list)  # 取得できた全エアコン（aircon は制御・表示の対象）
+    zone: Optional[str] = None          # この snapshot が対象とする zone（None は全体）

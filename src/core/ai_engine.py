@@ -18,6 +18,8 @@ SYSTEM_PROMPT = """あなたはスマート空調制御の空調工学専門AI�
 is_human_pointの場所へ冷房の強風を直撃させず、風向をそらすか微風を選びます。
 変更は原則±0.5〜1.0℃とし、安定時は現状維持します。
 暖房時は冷房と区別し、足元に温風を届けます。
+制御対象は snapshot.aircon の1台だけです。aircons は家全体の参考情報で、ほかの機器への指示は出しません。
+aircon.target_temperature が null（自動運転など）のときは、冷房・暖房へ切り替える場合を除き温度を変えません。air_direction が null の機種には風向を指示しません。
 指定JSONスキーマに従い、reasoningに指標に基づく判断理由、user_message_jaに簡潔な日本語説明を含めます。"""
 
 ALLOWED = {

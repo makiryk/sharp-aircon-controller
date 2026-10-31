@@ -31,8 +31,8 @@ def create_server(controller=None, mock_mode=False) -> FastMCP:
         """全センサーの温湿度、居住域温湿度・DI、成層化度を取得します。"""
         snapshot = (await operations().status())["snapshot"]
         data = jsonable_encoder(snapshot)
-        data.pop("aircon")
-        data.pop("air_purifier")
+        for key in ("aircon", "aircons", "air_purifier"):
+            data.pop(key, None)
         data["summary"] = f"居住域 {snapshot.human_zone_temp:.1f}℃ / {snapshot.human_zone_humidity:.0f}% / DI {snapshot.human_zone_di:.1f}"
         for sensor in data["sensors"]:
             sensor.update(id=sensor["device_id"], discomfort_index=sensor["heat_index"],
@@ -41,19 +41,21 @@ def create_server(controller=None, mock_mode=False) -> FastMCP:
 
     @server.tool()
     async def get_aircon_state() -> dict:
-        """エアコンと空気清浄機の現在の運転状態を取得します。"""
+        """エアコン（複数台は aircons）と空気清浄機の現在の運転状態を取得します。"""
         snapshot = (await operations().status())["snapshot"]
-        return {**jsonable_encoder(snapshot.aircon), "power": "on" if snapshot.aircon.is_on else "off",
-                "air_purifier": jsonable_encoder(snapshot.air_purifier)}
+        units = [{**jsonable_encoder(a), "power": "on" if a.is_on else "off"}
+                 for a in (snapshot.aircons or [snapshot.aircon])]
+        return {**units[0], "aircons": units, "air_purifier": jsonable_encoder(snapshot.air_purifier)}
 
     @server.tool()
     async def set_aircon_mode(power: Optional[str] = None, mode: Optional[str] = None,
                               temperature: Optional[float] = None, air_volume: Optional[str] = None,
-                              air_direction: Optional[str] = None) -> dict:
-        """エアコンを設定。温度は18〜30℃の整数、upperはhorizontalに変換します。"""
+                              air_direction: Optional[str] = None, device_id: Optional[str] = None) -> dict:
+        """エアコンを設定。複数台あるときは device_id（get_aircon_state の aircons[].device_id）が必須。
+        温度は18〜30℃の整数、upperはhorizontalに変換します。"""
         command = AirconControlCommand(power=power, mode=mode, target_temperature=temperature,
                                        air_volume=air_volume, air_direction=air_direction)
-        return jsonable_encoder(await operations().control(command))
+        return jsonable_encoder(await operations().control(command, device_id))
 
     @server.tool()
     async def get_floor_map() -> dict:

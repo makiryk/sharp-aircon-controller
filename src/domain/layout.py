@@ -30,6 +30,9 @@ class DeviceItem(BaseModel):
     is_primary_human_point: bool = False
     device_id: Optional[str] = None
     ip_address: Optional[str] = None
+    # 同じ zone の機器をまとめて扱う（エアコンが複数部屋にあるとき、各エアコンは自分の zone のセンサーで判断する）。
+    # 未指定のエアコンは全センサーを使う。
+    zone: Optional[str] = None
 
 class FloorMapLayout(BaseModel):
     room: RoomDimension = Field(default_factory=RoomDimension)

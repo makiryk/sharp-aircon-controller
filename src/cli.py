@@ -46,8 +46,9 @@ async def run(args):
     elif args.command == "daemon":
         await controller.start_loop(args.interval)
     else:
-        _, decision = await controller.run_once(force=getattr(args, "force", False), dry_run=args.command == "eval")
-        print(decision.model_dump_json(indent=2))
+        results = await controller.run_all(force=getattr(args, "force", False), dry_run=args.command == "eval")
+        print(json.dumps([{"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
+                           **d.model_dump()} for s, d in results], ensure_ascii=False, indent=2))
 
 
 def main(argv=None):

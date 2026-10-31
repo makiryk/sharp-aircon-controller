@@ -33,7 +33,7 @@ async def test_tool_discovery_and_schemas(server):
     mcp, _ = server
     tools = {t.name: t for t in await mcp.list_tools()}
     assert set(tools) == {"get_climate_metrics", "get_aircon_state", "set_aircon_mode", "get_floor_map", "run_ai_auto_tune"}
-    assert set(tools["set_aircon_mode"].inputSchema["properties"]) == {"power", "mode", "temperature", "air_volume", "air_direction"}
+    assert set(tools["set_aircon_mode"].inputSchema["properties"]) == {"power", "mode", "temperature", "air_volume", "air_direction", "device_id"}
     assert tools["run_ai_auto_tune"].inputSchema["properties"]["force"]["default"] is False
 
 
@@ -54,13 +54,13 @@ async def test_all_tools(server):
     assert result["success"]
     controller.echonet_client.set_aircon_state.assert_called_once_with(
         "", power="off", mode=None, temp=26, volume=None, direction=None)
-    controller.run_once = AsyncMock(wraps=controller.run_once)
+    controller.run_all = AsyncMock(wraps=controller.run_all)
     tune = structured(await mcp.call_tool("run_ai_auto_tune", {}))
-    controller.run_once.assert_awaited_once_with(force=False)
+    controller.run_all.assert_awaited_once_with(force=False)
     assert tune["reasoning"]
     assert tune["user_message"]
     await mcp.call_tool("run_ai_auto_tune", {"force":True})
-    assert controller.run_once.call_args.kwargs == {"force":True}
+    assert controller.run_all.call_args.kwargs == {"force":True}
 
 
 @pytest.mark.parametrize("values", [{"mode":"invalid"}, {"temperature":26.5}, {"temperature":100}])

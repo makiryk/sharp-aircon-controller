@@ -1,0 +1,109 @@
+"""Two aircons (e.g. 192.168.100.103 / .104), each judged from the sensors in its own zone."""
+from dataclasses import replace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from src.adapters.echonet.client import EchonetClient
+from src.adapters.switchbot.client import SwitchBotClient
+from src.core.aggregator import ClimateAggregator
+from src.core.ai_engine import GeminiDecisionEngine
+from src.core.interface_service import InterfaceService
+from src.core.safety_guard import SafetyGuard
+from src.core.scheduler import AutoAirconController
+from src.domain.aircon import AirconControlCommand
+from src.domain.climate import AirconState
+from src.domain.layout import DeviceItem, FloorMapLayout
+from tests.test_ai_engine import snapshot
+from tests.test_safety_guard import decision
+
+
+def layout(zone_b_meter=True):
+    devices = [
+        DeviceItem(id="ac_a", type="sharp_aircon", name="A", x=0, y=0, ip_address="10.9.0.3", zone="a"),
+        DeviceItem(id="ac_b", type="sharp_aircon", name="B", x=5, y=0, ip_address="10.9.0.4", zone="b"),
+        DeviceItem(id="meter_a", type="switchbot_meter", name="mA", x=1, y=1, zone="a", is_primary_human_point=True),
+    ]
+    if zone_b_meter:
+        devices.append(DeviceItem(id="meter_b", type="switchbot_meter", name="mB", x=4, y=1, zone="b",
+                                  is_primary_human_point=True))
+    return FloorMapLayout(devices=devices)
+
+
+def aggregator(zone_b_meter=True):
+    echonet = Mock(spec=EchonetClient)
+    echonet.get_aircon_state.side_effect = lambda ip: AirconState(
+        True, "cool", 26 if ip.endswith(".3") else None, "auto", None, 27, 18, ip)
+    switchbot = Mock(spec=SwitchBotClient)
+    switchbot.get_meter_status.side_effect = lambda device_id: {
+        "temperature": 24.0 if device_id == "meter_a" else 29.0, "humidity": 50.0}
+    return ClimateAggregator(layout(zone_b_meter), echonet, switchbot)
+
+
+async def test_one_snapshot_per_aircon_from_its_zone():
+    snaps = await aggregator().collect_snapshots()
+    assert [s.aircon.device_id for s in snaps] == ["ac_a", "ac_b"]
+    assert [s.zone for s in snaps] == ["a", "b"]
+    assert [s.human_zone_temp for s in snaps] == [24.0, 29.0]
+    assert {d.device_id for d in snaps[0].sensors} == {"ac_a", "meter_a"}
+    assert all(len(s.aircons) == 2 for s in snaps)
+
+
+async def test_whole_home_snapshot_lists_every_aircon():
+    snap = await aggregator().collect_snapshot()
+    assert snap.zone is None
+    assert [a.device_id for a in snap.aircons] == ["ac_a", "ac_b"]
+    assert snap.aircon.device_id == "ac_a"
+
+
+async def test_zone_without_humidity_is_skipped_not_fatal():
+    # Zone b has only the aircon (no humidity source), so only ac_a can be judged.
+    snaps = await aggregator(zone_b_meter=False).collect_snapshots()
+    assert [s.aircon.device_id for s in snaps] == ["ac_a"]
+
+
+def two_unit_controller():
+    a, b = snapshot(23), snapshot(23)
+    a.aircon = replace(a.aircon, device_id="ac_a", ip_address="10.9.0.3")
+    b.aircon = replace(b.aircon, device_id="ac_b", ip_address="10.9.0.4")
+    a.aircons = b.aircons = [a.aircon, b.aircon]
+    client = Mock(spec=EchonetClient)
+    client.set_aircon_state.return_value = True
+    ctl = AutoAirconController(AsyncMock(collect_snapshots=AsyncMock(return_value=[a, b]),
+                                         collect_snapshot=AsyncMock(return_value=a)),
+                               GeminiDecisionEngine(mock_mode=True), SafetyGuard(), client)
+    ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=lambda _: decision(air_volume="low"))
+    return ctl
+
+
+async def test_each_unit_written_with_its_own_interval():
+    ctl = two_unit_controller()
+    results = await ctl.run_all()
+    assert [d.should_change for _, d in results] == [True, True]
+    assert [c.args[0] for c in ctl.echonet_client.set_aircon_state.call_args_list] == ["10.9.0.3", "10.9.0.4"]
+    assert set(ctl.last_change_times) == {"ac_a", "ac_b"}
+    # Only ac_b's interval is reset: ac_a may change again, ac_b must wait.
+    ctl.last_change_times["ac_a"] = ctl.last_change_times["ac_a"].replace(year=2000)
+    results = await ctl.run_all()
+    assert [d.should_change for _, d in results] == [True, False]
+
+
+async def test_one_failing_unit_does_not_block_the_other():
+    ctl = two_unit_controller()
+    ctl.echonet_client.set_aircon_state.side_effect = lambda ip, **_: ip != "10.9.0.3"
+    with pytest.raises(RuntimeError):
+        await ctl.run_all()
+    assert set(ctl.last_change_times) == {"ac_b"}
+
+
+async def test_manual_control_requires_device_id_with_two_units():
+    ctl = two_unit_controller()
+    service = InterfaceService(ctl)
+    with pytest.raises(ValueError, match="device_id"):
+        await service.control(AirconControlCommand(power="off"))
+    result = await service.control(AirconControlCommand(power="off"), device_id="ac_b")
+    assert result["device_id"] == "ac_b"
+    ctl.echonet_client.set_aircon_state.assert_called_once_with(
+        "10.9.0.4", power="off", mode=None, temp=None, volume=None, direction=None)
+    with pytest.raises(ValueError, match="見つかりません"):
+        await service.control(AirconControlCommand(power="off"), device_id="nope")

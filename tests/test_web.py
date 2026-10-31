@@ -74,10 +74,11 @@ def test_manual_command_and_ai_decision(web):
     controller.echonet_client.set_aircon_state.assert_called_once_with(
         "", power="on", mode="cool", temp=26, volume="low", direction="horizontal")
     assert controller.last_change_time is not None
-    original = controller.run_once
-    controller.run_once = AsyncMock(wraps=original)
+    original = controller.run_all
+    controller.run_all = AsyncMock(wraps=original)
     result = client.post("/api/ai/tune").json()
-    controller.run_once.assert_awaited_once_with(force=True)
+    controller.run_all.assert_awaited_once_with(force=True)
+    assert len(result["units"]) == 1
     assert result["decision"]["reasoning"]
     assert client.get("/api/status").json()["decision"] == result["decision"]
 
@@ -96,6 +97,7 @@ def test_device_failure_and_sensor_failure(web):
     assert client.post("/api/aircon/control", json={"power":"off"}).status_code == 503
     assert controller.last_change_time is None
     controller.aggregator.collect_snapshot = AsyncMock(side_effect=RuntimeError("offline"))
+    controller.aggregator.collect_snapshots = AsyncMock(side_effect=RuntimeError("offline"))
     assert client.get("/api/status").status_code == 503
     assert client.post("/api/ai/tune").status_code == 503
 
