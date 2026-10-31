@@ -1,4 +1,5 @@
 """Small synchronous ECHONET Lite UDP adapter."""
+import errno
 import math
 import socket
 import time
@@ -59,12 +60,36 @@ def _value(properties, epc, mapping=None, optional=False, signed=False):
 
 
 class EchonetClient:
-    def __init__(self, timeout=2.0, retries=2, mock_mode=False):
+    """ECHONET Lite client.
+
+    Real devices (SHARP aircon/purifier, verified 2026-10-31) send every response to UDP port 3610
+    rather than to the request's source port, so requests are sent from a socket bound to 3610.
+    Only one socket per host can own that port: if another process (e.g. the web UI while the
+    daemon is polling) holds it, binding is retried until the request deadline.
+    """
+
+    def __init__(self, timeout=2.0, retries=2, mock_mode=False, bind_port=3610):
         if timeout <= 0 or not 0 <= retries <= 2:
             raise ValueError("Invalid timeout or retries")
         self.timeout, self.retries, self.mock_mode = timeout, retries, mock_mode
+        self.bind_port = bind_port
         self._tid = 0
         self._lock = Lock()
+        self._sock_lock = Lock()
+
+    def _socket(self, deadline):
+        """UDP socket bound to bind_port (0 = any port), waiting while another process holds it."""
+        while True:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                if self.bind_port:
+                    sock.bind(("", self.bind_port))
+                return sock
+            except OSError as e:
+                sock.close()
+                if e.errno not in (errno.EADDRINUSE, 10048) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
 
     def _next_tid(self):
         with self._lock:
@@ -78,9 +103,9 @@ class EchonetClient:
         packet = encode_packet(tid, deoj, esv, properties)
         for attempt in range(self.retries + 1):
             try:
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                deadline = time.monotonic() + self.timeout
+                with self._sock_lock, self._socket(deadline) as sock:
                     sock.sendto(packet, (ip, 3610))
-                    deadline = time.monotonic() + self.timeout
                     while True:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -93,7 +118,8 @@ class EchonetClient:
                             continue
                         if address != (ip, 3610) or result['tid'] != tid or result['seoj'] != deoj or result['deoj'] != SEOJ:
                             continue
-                        if result['esv'] != {0x62: 0x72, 0x61: 0x71}[esv]:
+                        # Get_SNA (0x52): the device answered but left unsupported properties empty.
+                        if result['esv'] not in {0x62: (0x72, 0x52), 0x61: (0x71,)}[esv]:
                             raise ValueError("Device rejected ECHONET request")
                         if set(result['properties']) != set(properties):
                             raise ValueError("Incomplete ECHONET response")
@@ -109,9 +135,9 @@ class EchonetClient:
             raise ValueError("Timeout must be positive")
         tid = self._next_tid()
         devices = {}
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        deadline = time.monotonic() + timeout
+        with self._sock_lock, self._socket(deadline) as sock:
             sock.sendto(encode_packet(tid, NODE_PROFILE, 0x62, {0xD6: b""}), ("224.0.23.0", 3610))
-            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 sock.settimeout(max(0.001, deadline - time.monotonic()))
                 try:
@@ -135,8 +161,11 @@ class EchonetClient:
         if self.mock_mode:
             return AirconState(True, "cool", 25, "auto", "auto", 27, 30, ip)
         p = self._request(ip, AIRCON, 0x62, dict.fromkeys([0x80, 0xB0, 0xB3, 0xA0, 0xA4, 0xBB, 0xBE], b""))
+        # SHARP units leave A4 (vertical direction) empty, and report B3=0xFD (undefined) in auto mode.
+        target = _value(p, 0xB3, optional=True)
         return AirconState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xB0, MODES),
-                           _value(p, 0xB3), _value(p, 0xA0, VOLUMES), _value(p, 0xA4, DIRECTIONS),
+                           target if target is not None and 0 <= target <= 50 else None,
+                           _value(p, 0xA0, VOLUMES), _value(p, 0xA4, DIRECTIONS, optional=True) or "auto",
                            _value(p, 0xBB, signed=True), _value(p, 0xBE, signed=True, optional=True), ip)
 
     def set_aircon_state(self, ip, power=None, mode=None, temp=None, volume=None, direction=None):
@@ -173,4 +202,4 @@ class EchonetClient:
         humidity = _value(p, 0xBA, optional=True)
         return AirPurifierState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xA0, VOLUMES),
             _value(p, 0xBB, signed=True, optional=True), humidity if humidity is not None and humidity <= 100 else None,
-            _value(p, 0xC1, {"dirty": 0x41, "clean": 0x42}), ip)
+            _value(p, 0xC1, {"dirty": 0x41, "clean": 0x42}, optional=True) or "clean", ip)

@@ -30,6 +30,7 @@ ENV/
 .env
 .env.local
 *.key
+deploy/secrets/
 
 # IDE
 .vscode/

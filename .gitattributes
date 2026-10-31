@@ -1,0 +1,5 @@
+# Linux（VM・コンテナ）で実行するファイルは、Windows で checkout しても LF のままにする
+*.sh text eol=lf
+*.tmpl text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf

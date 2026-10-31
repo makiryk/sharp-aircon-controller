@@ -88,6 +88,57 @@ def test_wrong_tid_and_source_are_ignored():
         assert EchonetClient().set_aircon_state("192.0.2.1", power="off")
 
 
+def test_get_sna_from_real_sharp_units():
+    # Captured 2026-10-31: aircon in auto mode (B3=0xFD, A4 unsupported) and purifier without sensors.
+    from src.adapters.echonet.client import AIR_PURIFIER
+    aircon = encode_packet(1, SEOJ, 0x52, {0x80: b"\x30", 0xB0: b"\x41", 0xB3: b"\xfd", 0xA0: b"\x41",
+                                           0xA4: b"", 0xBB: b"\x1a", 0xBE: b"\x12"}, seoj=AIRCON)
+    with patch("socket.socket", return_value=udp_socket([(aircon, ("192.0.2.1", 3610))])):
+        state = EchonetClient().get_aircon_state("192.0.2.1")
+    assert (state.operation_mode, state.target_temperature, state.air_direction) == ("auto", None, "auto")
+    assert (state.internal_temperature, state.outdoor_temperature) == (26, 18)
+    purifier = encode_packet(2, SEOJ, 0x52, {0x80: b"\x30", 0xA0: b"\x41", 0xBA: b"", 0xBB: b"", 0xC1: b""},
+                             seoj=AIR_PURIFIER)
+    client = EchonetClient()
+    client._tid = 1
+    with patch("socket.socket", return_value=udp_socket([(purifier, ("192.0.2.1", 3610))])):
+        p = client.get_air_purifier_state("192.0.2.1")
+    assert (p.is_on, p.air_volume, p.temperature, p.humidity, p.air_quality) == (True, "auto", None, None, "clean")
+
+
+def test_set_sna_is_rejected():
+    packet = encode_packet(1, SEOJ, 0x51, {0xA4: b"\x41"}, seoj=AIRCON)
+    with patch("socket.socket", return_value=udp_socket([(packet, ("192.0.2.1", 3610))])), pytest.raises(ValueError):
+        EchonetClient().set_aircon_state("192.0.2.1", direction="auto")
+
+
+def test_requests_are_sent_from_port_3610():
+    # Real devices answer to UDP 3610, not to the request's source port.
+    response = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
+    sock = udp_socket([(response, ("192.0.2.1", 3610))])
+    with patch("socket.socket", return_value=sock):
+        assert EchonetClient().set_aircon_state("192.0.2.1", power="off")
+    sock.bind.assert_called_once_with(("", 3610))
+
+
+def test_bind_waits_while_port_is_busy():
+    import errno
+    busy, free = MagicMock(), udp_socket([(encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON),
+                                           ("192.0.2.1", 3610))])
+    busy.bind.side_effect = OSError(errno.EADDRINUSE, "in use")
+    with patch("socket.socket", side_effect=[busy, free]), patch("time.sleep"):
+        assert EchonetClient().set_aircon_state("192.0.2.1", power="off")
+    busy.close.assert_called_once()
+
+
+def test_bind_port_zero_skips_bind():
+    response = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
+    sock = udp_socket([(response, ("192.0.2.1", 3610))])
+    with patch("socket.socket", return_value=sock):
+        assert EchonetClient(bind_port=0).set_aircon_state("192.0.2.1", power="off")
+    sock.bind.assert_not_called()
+
+
 def test_incomplete_ack():
     packet = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
     with patch("socket.socket", return_value=udp_socket([(packet, ("192.0.2.1", 3610))])), pytest.raises(ValueError):
