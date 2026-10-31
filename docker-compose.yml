@@ -1,0 +1,25 @@
+services:
+  sharp-aircon-controller:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sharp-aircon-controller
+    restart: always
+    # TailscaleのSubnet Router経由で宅内LAN (192.168.x.x) のECHONET Lite (UDP) に直接疎通させるため、
+    # hostネットワークモードを推奨。ブリッジモードの場合は ports を利用可能。
+    network_mode: host
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - SWITCHBOT_TOKEN=${SWITCHBOT_TOKEN}
+      - SWITCHBOT_SECRET=${SWITCHBOT_SECRET}
+      - SHARP_AIRCON_IP=${SHARP_AIRCON_IP}
+      - SHARP_AIR_PURIFIER_IP=${SHARP_AIR_PURIFIER_IP}
+      - WEB_HOST=0.0.0.0
+      - WEB_PORT=8000
+      - AUTO_TUNE_INTERVAL_MINUTES=10
+      - MOCK_MODE=${MOCK_MODE:-false}
+    volumes:
+      # マップ配置データ（layout.json）をホスト側で永続化
+      - ./data:/app/data
+      # .env ファイルのバインド
+      - ./.env:/app/.env:ro

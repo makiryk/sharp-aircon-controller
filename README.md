@@ -38,6 +38,15 @@ SHARPエアコンの自動運転を、SwitchBot温湿度計やSHARP空気清浄�
 .\.venv\Scripts\python -m src.web.app --mock
 ```
 
+## クラウド常時稼働（OCI ＋ Tailscale ＋ Docker）
+
+自宅PCを起動せずに24時間365日常時自動稼働させる手順は、[クラウド常時稼働ガイド（docs/cloud_deployment_guide.md）](docs/cloud_deployment_guide.md) を参照してください。
+
+```bash
+# Docker Compose によるワンタッチ常時起動
+docker compose up -d
+```
+
 ブラウザで `http://127.0.0.1:8000` を開きます。家具・機器をドラッグし、詳細欄でサイズ・設置高さ・吹き出し角度を変更して「レイアウト保存」を押すと `data/layout.json` に保存されます。温度分布はIDW法（距離の二乗による逆数重み、透明度0.4）の推定値で、3秒ごとにセンサー値を更新します。「Tune」はAI診断と必要な機器操作を実行します。モックモードの測定値は固定値です。
 
 実機では `.env` の機器IP・SwitchBot認証情報・Geminiキーを設定し、`--mock` を外します。保存済みレイアウトがなければ `data/layout.example.json` を読み込みます。UIのドラッグ中の変更は保存するまでサーバーへ反映されません。
