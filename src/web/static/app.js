@@ -99,11 +99,14 @@ function airconPicker(){let sel=$('aircon-select');if(!sel){sel=document.createE
 let lastStatus=null;
 function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=true;const s=snapshot,a=airconPicker();$('human-temp').textContent=fmt(s.human_zone_temp);$('human-humidity').textContent=`/ ${fmt(s.human_zone_humidity)}%`;$('stratification').textContent=`${fmt(s.vertical_temp_diff)}℃`;$('di').textContent=fmt(s.human_zone_di);$('power').textContent=a.is_on?'ON':'OFF';
   const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['モード',modes[a.operation_mode]||a.operation_mode],['設定温度',`${fmt(a.target_temperature)}℃`],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
-  const dec=(a&&data.decisions?.[a.device_id])||data.decision;if(dec){$('ai-message').textContent=dec.user_message_ja;$('ai-reasoning').textContent=dec.reasoning;}
+  // 複数台では選択中の機器の判断だけを出す（他の機器の判断を取り違えない）。単一台は従来どおり。
+  const multi=aircons().length>1,dec=multi?data.decisions?.[a?.device_id]:(data.decision||(a&&data.decisions?.[a.device_id]));
+  if(dec){$('ai-message').textContent=dec.user_message_ja;$('ai-reasoning').textContent=dec.reasoning;}
+  else if(multi){$('ai-message').textContent='このエアコンはまだ評価されていません';$('ai-reasoning').textContent='';}
   $('sensor-list').replaceChildren();for(const sensor of s.sensors){const div=document.createElement('div'),name=document.createElement('strong'),value=document.createElement('span');div.className='sensor';name.textContent=sensor.name;value.textContent=`${fmt(sensor.temperature)}℃ · ${fmt(sensor.humidity)}% · DI ${fmt(sensor.heat_index)}`;div.append(name,value);$('sensor-list').append(div);}$('updated').textContent=`測定 ${new Date(s.timestamp).toLocaleTimeString('ja-JP')}`;
 }
 async function poll(){try{const data=await api('/api/status');updateStatus(data);$('connection').textContent='● リアルタイム監視中';}catch(e){$('connection').textContent='接続エラー • 再試行中';$('updated').textContent='表示値は最終取得時点の値です';}}
-$('tune').onclick=()=>busy($('tune'),async()=>{const result=await api('/api/ai/tune',{});updateStatus(result);notice(result.executed?'AI診断と制御を実行しました':'AI診断完了：設定を維持します');await poll();});
+$('tune').onclick=()=>busy($('tune'),async()=>{const result=await api('/api/ai/tune',{});notice(result.executed?'AI診断と制御を実行しました':'AI診断完了：設定を維持します');await poll();});
 $('control-form').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const values=Object.fromEntries(new FormData(e.target));values.target_temperature=Number(values.target_temperature);const id=$('aircon-select')?.value;await api('/api/aircon/control'+(aircons().length>1&&id?`?device_id=${encodeURIComponent(id)}`:''),values);notice('設定を反映しました');await poll();});};
 new ResizeObserver(resize).observe(canvas);
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});

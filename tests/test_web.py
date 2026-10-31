@@ -102,6 +102,22 @@ def test_device_failure_and_sensor_failure(web):
     assert client.post("/api/ai/tune").status_code == 503
 
 
+def test_auto_tune_loop_runs_inside_the_web_process(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
+    controller = build_interface_controller(mock_mode=True)
+    started = {}
+
+    async def fake_loop(interval, stop):
+        started["interval"] = interval
+        await stop.wait()
+        started["stopped"] = True
+    controller.start_loop = fake_loop
+    with TestClient(create_app(controller, auto_interval_minutes=10)) as client:
+        assert client.get("/api/status").status_code == 200
+        assert started["interval"] == 10
+    assert started["stopped"]
+
+
 def test_create_mock_without_injected_controller(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
     with TestClient(create_app(mock_mode=True)) as client:

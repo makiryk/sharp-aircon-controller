@@ -131,6 +131,20 @@ def test_bind_waits_while_port_is_busy():
     busy.close.assert_called_once()
 
 
+def test_waiting_for_the_port_does_not_consume_the_response_window():
+    import threading
+    import time as real_time
+    response = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
+    sock = udp_socket([(response, ("192.0.2.1", 3610))])
+    client = EchonetClient(timeout=0.2, retries=0)
+    client._sock_lock.acquire()
+    threading.Timer(0.4, client._sock_lock.release).start()  # another request holds the port for 2x timeout
+    started = real_time.monotonic()
+    with patch("socket.socket", return_value=sock):
+        assert client.set_aircon_state("192.0.2.1", power="off")
+    assert real_time.monotonic() - started >= 0.35
+
+
 def test_bind_port_zero_skips_bind():
     response = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
     sock = udp_socket([(response, ("192.0.2.1", 3610))])

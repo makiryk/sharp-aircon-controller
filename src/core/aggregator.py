@@ -62,7 +62,10 @@ class ClimateAggregator:
             logger.warning("Sensor %s unavailable: %s", device.id, exc)
             cached = self._cache.get(device.id)
             if cached and now - cached[4] < self.MAX_AGE:
-                return (device, *cached[1:])
+                value = cached[1]
+                if device.type in ("sharp_aircon", "sharp_air_purifier"):
+                    value = replace(value, stale=True)  # usable for display/sensing, never for control
+                return (device, value, *cached[2:])
             return None
 
     async def _readings(self):

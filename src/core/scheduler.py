@@ -45,11 +45,20 @@ class AutoAirconController:
     def record_change(self, key: str):
         self.last_change_times[key] = datetime.now(timezone.utc)
 
-    def _last_change_for(self, snapshot: ClimateSpatialSnapshot) -> Optional[datetime]:
-        times = [self.last_change_times.get(aircon_key(snapshot.aircon))]
-        if snapshot.air_purifier:
-            times.append(self.last_change_times.get(purifier_key(snapshot.air_purifier)))
-        return max((t for t in times if t is not None), default=None)
+    def _recently_changed(self, key: str) -> bool:
+        last = self.last_change_times.get(key)
+        return last is not None and (datetime.now(timezone.utc) - last).total_seconds() \
+            < self.safety_guard.min_change_interval_seconds
+
+    @staticmethod
+    def _drop(decision: AIControlDecision, fields, reason: str):
+        command = decision.commands
+        if any(getattr(command, f) is not None for f in fields):
+            for f in fields:
+                setattr(command, f, None)
+            decision.reasoning += f"。{reason}"
+        if not any(v is not None for v in command.model_dump().values()):
+            decision.should_change = False
 
     async def run_all(self, force=False, dry_run=False) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
         async with self._lock:
@@ -82,7 +91,17 @@ class AutoAirconController:
                 else math.floor(target) if target > current else math.ceil(target))
         if decision.commands.air_direction == "upper":
             decision.commands.air_direction = "horizontal"
-        decision = self.safety_guard.filter_decision(decision, snapshot.aircon, self._last_change_for(snapshot), force)
+        # The aircon's own history gates this decision; a shared purifier is gated by its own history below,
+        # so a purifier change made for another unit never blocks this aircon.
+        decision = self.safety_guard.filter_decision(decision, snapshot.aircon, self.last_change_times.get(key), force)
+        aircon_fields = ("power", "mode", "target_temperature", "air_volume", "air_direction")
+        if snapshot.aircon.stale:
+            self._drop(decision, aircon_fields, "エアコンの最新状態を取得できないため操作しません")
+        purifier = snapshot.air_purifier
+        if purifier and purifier.stale:
+            self._drop(decision, ("air_purifier_airflow",), "空気清浄機の最新状態を取得できないため操作しません")
+        elif purifier and not force and self._recently_changed(purifier_key(purifier)):
+            self._drop(decision, ("air_purifier_airflow",), "空気清浄機はチャタリング防止インターバル待機中")
         previous = self._last_control_snapshots.get(key)
         if previous is not None and not force:
             stable = (abs(snapshot.human_zone_temp - previous.human_zone_temp) <= self.safety_guard.deadband_temp
@@ -98,8 +117,6 @@ class AutoAirconController:
             bounds = self.safety_guard.heat_temp_range if mode == "heat" else self.safety_guard.cool_temp_range
             decision.commands.target_temperature = max(math.ceil(bounds[0]), min(math.floor(bounds[1]),
                 round(decision.commands.target_temperature)))
-        if not dry_run:
-            self._last_control_snapshots[key] = snapshot
         if decision.should_change and not dry_run:
             command = decision.commands
             airflow = command.air_purifier_airflow
@@ -113,6 +130,8 @@ class AutoAirconController:
                 if not ok:
                     raise RuntimeError("Aircon command rejected")
                 self.record_change(key)
+                # Deadband baseline = conditions at the last successful write (not merely the last cycle).
+                self._last_control_snapshots[key] = snapshot
             if airflow:
                 ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,
                     snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip, volume=airflow)

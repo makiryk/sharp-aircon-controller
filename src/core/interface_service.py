@@ -46,19 +46,23 @@ class InterfaceService:
             return {"snapshot": snapshot, "decision": self.controller.last_decision,
                     "decisions": dict(self.controller.last_decisions)}
 
-    @staticmethod
-    def _select_aircon(snapshot, device_id):
-        """The unit addressed by device_id; may be omitted only when there is a single aircon."""
+    def _select_aircon(self, snapshot, device_id):
+        """The unit addressed by device_id. It may be omitted only when the layout configures a single
+        aircon (judged from the configuration, not from how many units happened to answer)."""
+        configured = [d.id for d in self.controller.aggregator.layout.devices if d.type == "sharp_aircon"]
         units = snapshot.aircons or [snapshot.aircon]
         if device_id is None:
-            if len(units) > 1:
-                raise ValueError("エアコンが複数あります。device_id で対象を指定してください: "
-                                 + ", ".join(str(a.device_id) for a in units))
-            return units[0]
-        for unit in units:
-            if device_id in (unit.device_id, unit.ip_address):
-                return unit
-        raise ValueError(f"エアコン {device_id} が見つかりません")
+            if len(configured) > 1:
+                raise ValueError("エアコンが複数あります。device_id で対象を指定してください: " + ", ".join(configured))
+            unit = units[0]
+        else:
+            unit = next((u for u in units if device_id in (u.device_id, u.ip_address)), None)
+            if unit is None:
+                raise ValueError(f"エアコン {device_id} の状態を取得できません" if device_id in configured
+                                 else f"エアコン {device_id} が見つかりません")
+        if unit.stale:
+            raise ValueError(f"エアコン {unit.device_id} の最新状態を取得できないため操作しません")
+        return unit
 
     async def save_layout(self, layout: FloorMapLayout):
         room = layout.room
@@ -111,6 +115,8 @@ class InterfaceService:
             snapshot = await self.controller.aggregator.collect_snapshot()
             if command.air_purifier_airflow and not snapshot.air_purifier:
                 raise ValueError("空気清浄機が見つかりません")
+            if command.air_purifier_airflow and snapshot.air_purifier.stale:
+                raise ValueError("空気清浄機の最新状態を取得できないため操作しません")
             values = dict(power=command.power, mode=command.mode, temp=target,
                           volume=command.air_volume, direction=command.air_direction)
             aircon = None

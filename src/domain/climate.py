@@ -35,6 +35,7 @@ class AirconState:
     ip_address: Optional[str] = None
     device_id: Optional[str] = None  # レイアウト上の機器 ID（複数台の区別に使う）
     name: Optional[str] = None
+    stale: bool = False  # 今回の取得に失敗し、キャッシュ（最大15分前）の値。制御の書き込みには使わない
 
 @dataclass
 class AirPurifierState:
@@ -44,6 +45,7 @@ class AirPurifierState:
     humidity: Optional[float] = None
     air_quality: str = "clean"  # clean / dirty
     ip_address: Optional[str] = None
+    stale: bool = False  # キャッシュの値（AirconState.stale と同じ）
 
 @dataclass
 class ClimateSpatialSnapshot:

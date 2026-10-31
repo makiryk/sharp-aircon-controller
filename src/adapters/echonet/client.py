@@ -103,9 +103,11 @@ class EchonetClient:
         packet = encode_packet(tid, deoj, esv, properties)
         for attempt in range(self.retries + 1):
             try:
-                deadline = time.monotonic() + self.timeout
-                with self._sock_lock, self._socket(deadline) as sock:
+                # Deadlines start only after this thread owns the port: time spent queued behind
+                # another request must not eat into this request's response window.
+                with self._sock_lock, self._socket(time.monotonic() + self.timeout) as sock:
                     sock.sendto(packet, (ip, 3610))
+                    deadline = time.monotonic() + self.timeout
                     while True:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -135,9 +137,9 @@ class EchonetClient:
             raise ValueError("Timeout must be positive")
         tid = self._next_tid()
         devices = {}
-        deadline = time.monotonic() + timeout
-        with self._sock_lock, self._socket(deadline) as sock:
+        with self._sock_lock, self._socket(time.monotonic() + timeout) as sock:
             sock.sendto(encode_packet(tid, NODE_PROFILE, 0x62, {0xD6: b""}), ("224.0.23.0", 3610))
+            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 sock.settimeout(max(0.001, deadline - time.monotonic()))
                 try:

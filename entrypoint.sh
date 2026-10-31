@@ -9,7 +9,7 @@ if [ ! -f /app/data/layout.json ] && [ -f /app/data/layout.example.json ]; then
     cp /app/data/layout.example.json /app/data/layout.json
 fi
 
-# 自動運転ループのインターバル（分、既定10分）
+# 自動運転ループのインターバル（分、既定10分。0 で自動運転なし）
 INTERVAL=${AUTO_TUNE_INTERVAL_MINUTES:-10}
 MOCK_FLAG=""
 if [ "${MOCK_MODE}" = "true" ] || [ "${MOCK_MODE}" = "1" ]; then
@@ -19,11 +19,7 @@ else
     echo "[MODE] Running in PRODUCTION mode (connecting to real devices/APIs)"
 fi
 
-# バックグラウンドで自動運転デーモンを起動
-echo "Starting background auto-tune daemon (interval: ${INTERVAL}m)..."
-python -m src.cli ${MOCK_FLAG} daemon --interval ${INTERVAL} &
-DAEMON_PID=$!
-
-# フォアグラウンドで FastAPI Web UI サーバーを起動
-echo "Starting FastAPI Web UI on http://${WEB_HOST:-0.0.0.0}:${WEB_PORT:-8000}..."
-exec uvicorn src.web.app:app --host "${WEB_HOST:-0.0.0.0}" --port "${WEB_PORT:-8000}"
+# Web UI と自動運転を1つのプロセスで動かす。別プロセスにすると、変更履歴（チャタリング防止）・
+# 制御の排他・UDP 3610 の利用・レイアウトの更新がプロセスごとに分かれてしまうため。
+echo "Starting Web UI on http://${WEB_HOST:-0.0.0.0}:${WEB_PORT:-8000} with auto-tune every ${INTERVAL}m..."
+exec python -m src.web.app ${MOCK_FLAG} --host "${WEB_HOST:-0.0.0.0}" --port "${WEB_PORT:-8000}" --auto-interval "${INTERVAL}"

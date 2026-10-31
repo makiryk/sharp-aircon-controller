@@ -69,9 +69,9 @@ def two_unit_controller():
     a.aircons = b.aircons = [a.aircon, b.aircon]
     client = Mock(spec=EchonetClient)
     client.set_aircon_state.return_value = True
-    ctl = AutoAirconController(AsyncMock(collect_snapshots=AsyncMock(return_value=[a, b]),
-                                         collect_snapshot=AsyncMock(return_value=a)),
-                               GeminiDecisionEngine(mock_mode=True), SafetyGuard(), client)
+    agg = AsyncMock(collect_snapshots=AsyncMock(return_value=[a, b]), collect_snapshot=AsyncMock(return_value=a))
+    agg.layout = layout()
+    ctl = AutoAirconController(agg, GeminiDecisionEngine(mock_mode=True), SafetyGuard(), client)
     ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=lambda _: decision(air_volume="low"))
     return ctl
 
@@ -107,3 +107,60 @@ async def test_manual_control_requires_device_id_with_two_units():
         "10.9.0.4", power="off", mode=None, temp=None, volume=None, direction=None)
     with pytest.raises(ValueError, match="見つかりません"):
         await service.control(AirconControlCommand(power="off"), device_id="nope")
+
+
+async def test_device_id_required_by_configuration_even_if_one_unit_is_down():
+    ctl = two_unit_controller()
+    only_a = (await ctl.aggregator.collect_snapshots())[0]
+    only_a.aircons = [only_a.aircon]
+    ctl.aggregator.collect_snapshot = AsyncMock(return_value=only_a)
+    service = InterfaceService(ctl)
+    with pytest.raises(ValueError, match="device_id"):
+        await service.control(AirconControlCommand(power="off"))
+    with pytest.raises(ValueError, match="状態を取得できません"):
+        await service.control(AirconControlCommand(power="off"), device_id="ac_b")
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+async def test_cached_state_is_never_used_for_writes():
+    ctl = two_unit_controller()
+    a, b = await ctl.aggregator.collect_snapshots()
+    a.aircon = replace(a.aircon, stale=True)
+    results = await ctl.run_all()
+    assert [d.should_change for _, d in results] == [False, True]
+    assert "最新状態を取得できない" in results[0][1].reasoning
+    assert [c.args[0] for c in ctl.echonet_client.set_aircon_state.call_args_list] == ["10.9.0.4"]
+    a.aircons = [a.aircon, b.aircon]
+    ctl.aggregator.collect_snapshot = AsyncMock(return_value=a)
+    with pytest.raises(ValueError, match="最新状態"):
+        await InterfaceService(ctl).control(AirconControlCommand(power="off"), device_id="ac_a")
+
+
+async def test_shared_purifier_change_does_not_block_the_other_aircon():
+    ctl = two_unit_controller()
+    ctl.echonet_client.set_air_purifier_state.return_value = True
+    ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=[decision(air_purifier_airflow="med"),
+                                                            decision(air_volume="low", air_purifier_airflow="high")])
+    results = await ctl.run_all()
+    # A changed the purifier; B still changes its own aircon, only B's purifier request waits.
+    assert results[1][1].should_change and results[1][1].commands.air_volume == "low"
+    assert results[1][1].commands.air_purifier_airflow is None
+    ctl.echonet_client.set_air_purifier_state.assert_called_once()
+    assert [c.args[0] for c in ctl.echonet_client.set_aircon_state.call_args_list] == ["10.9.0.4"]
+
+
+async def test_deadband_baseline_only_moves_on_successful_writes():
+    ctl = two_unit_controller()
+    ctl.echonet_client.set_aircon_state.return_value = False
+    with pytest.raises(RuntimeError):
+        await ctl.run_all()
+    assert ctl._last_control_snapshots == {}
+
+
+def test_cached_aircon_reading_is_marked_stale():
+    agg = aggregator()
+    import asyncio
+    asyncio.run(agg.collect_snapshots())
+    agg.echonet_client.get_aircon_state.side_effect = OSError("timeout")
+    snaps = asyncio.run(agg.collect_snapshots())
+    assert all(s.aircon.stale for s in snaps)

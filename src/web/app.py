@@ -1,6 +1,8 @@
-"""Launch: python -m src.web.app [--mock] [--host 127.0.0.1] [--port 8000]."""
+"""Launch: python -m src.web.app [--mock] [--host 127.0.0.1] [--port 8000] [--auto-interval 10]."""
 import argparse
+import asyncio
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -17,8 +19,25 @@ STATIC = Path(__file__).parent / "static"
 logger = logging.getLogger(__name__)
 
 
-def create_app(controller: Optional[AutoAirconController] = None, mock_mode: bool = False) -> FastAPI:
-    app = FastAPI(title="SHARP 空間コンフォート")
+def create_app(controller: Optional[AutoAirconController] = None, mock_mode: bool = False,
+               auto_interval_minutes: Optional[float] = None) -> FastAPI:
+    """auto_interval_minutes を指定すると、自動運転ループをこのプロセス内で動かす。
+
+    手動操作と自動運転を同じプロセス・同じコントローラーに置くことで、変更履歴（チャタリング防止）、
+    制御の排他、UDP 3610 の利用、レイアウトの更新が一つにまとまる。別プロセスの daemon と併用しない。
+    """
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        stop, task = asyncio.Event(), None
+        if auto_interval_minutes:
+            logger.info("自動運転ループを開始します（%s 分間隔）", auto_interval_minutes)
+            task = asyncio.create_task(app.state.controller.start_loop(auto_interval_minutes, stop))
+        yield
+        if task:
+            stop.set()
+            await task
+
+    app = FastAPI(title="SHARP 空間コンフォート", lifespan=lifespan)
     app.state.controller = controller if controller is not None else build_interface_controller(mock_mode)
     service = InterfaceService(app.state.controller)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -67,5 +86,9 @@ if __name__ == "__main__":
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--auto-interval", type=float, default=0,
+                        help="自動運転の間隔（分）。0 なら自動運転しない（手動操作のみ）")
     args = parser.parse_args()
-    uvicorn.run(create_app(mock_mode=args.mock), host=args.host, port=args.port)
+    logging.basicConfig(level=logging.INFO)
+    uvicorn.run(create_app(mock_mode=args.mock, auto_interval_minutes=args.auto_interval or None),
+                host=args.host, port=args.port)
