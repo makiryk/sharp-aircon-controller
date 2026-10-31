@@ -1,0 +1,61 @@
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import List, Optional
+
+def calculate_discomfort_index(temp_celsius: float, humidity_percent: float) -> float:
+    """不快指数 (Discomfort Index: DI) を計算する
+    DI = 0.81 * T + 0.01 * H * (0.99 * T - 14.3) + 46.3
+    """
+    return round(0.81 * temp_celsius + 0.01 * humidity_percent * (0.99 * temp_celsius - 14.3) + 46.3, 1)
+
+@dataclass
+class SensorMetric:
+    device_id: str
+    name: str
+    temperature: float          # ℃
+    humidity: float             # %
+    heat_index: float           # 不快指数 (DI)
+    x: float                    # マップX座標 (m)
+    y: float                    # マップY座標 (m)
+    height_meters: float        # 床面からの高さ (m)
+    height_level: str           # floor / seating / standing / ceiling
+    is_human_point: bool        # 人の主たる滞在ポイントか
+    is_solar_point: bool        # 日射・窓際ポイントか
+    timestamp: datetime = field(default_factory=datetime.now)
+
+@dataclass
+class AirconState:
+    is_on: bool
+    operation_mode: str         # cool / heat / dry / fan / auto
+    target_temperature: float   # 設定温度 (℃)
+    air_volume: str             # auto / low / med / high / silent
+    air_direction: str          # auto / horizontal / upper / lower
+    internal_temperature: float # 吸込温度 (℃)
+    outdoor_temperature: Optional[float] = None
+    ip_address: Optional[str] = None
+
+@dataclass
+class AirPurifierState:
+    is_on: bool
+    air_volume: str             # auto / low / med / high
+    temperature: Optional[float] = None
+    humidity: Optional[float] = None
+    air_quality: str = "clean"  # clean / dirty
+    ip_address: Optional[str] = None
+
+@dataclass
+class ClimateSpatialSnapshot:
+    timestamp: datetime
+    sensors: List[SensorMetric]
+    aircon: AirconState
+    air_purifier: Optional[AirPurifierState] = None
+    outdoor_temperature: Optional[float] = None
+    outdoor_humidity: Optional[float] = None
+    
+    # 計算集約値
+    temp_min: float = 0.0
+    temp_max: float = 0.0
+    vertical_temp_diff: float = 0.0     # 天井付近と着座域の温度差 (成層化度)
+    human_zone_temp: float = 0.0        # 人の居場所の温度
+    human_zone_humidity: float = 0.0    # 人の居場所の湿度
+    human_zone_di: float = 0.0          # 人の居場所の不快指数

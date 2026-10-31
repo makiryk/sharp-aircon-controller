@@ -1,0 +1,24 @@
+import os
+from pathlib import Path
+from pydantic import BaseModel
+from dotenv import load_dotenv
+
+# プロジェクトルートの .env をロード
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
+
+class Settings(BaseModel):
+    gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+    switchbot_token: str = os.getenv("SWITCHBOT_TOKEN", "")
+    switchbot_secret: str = os.getenv("SWITCHBOT_SECRET", "")
+    sharp_aircon_ip: str = os.getenv("SHARP_AIRCON_IP", "")
+    sharp_air_purifier_ip: str = os.getenv("SHARP_AIR_PURIFIER_IP", "")
+    
+    web_host: str = os.getenv("WEB_HOST", "0.0.0.0")
+    web_port: int = int(os.getenv("WEB_PORT", "8000"))
+    auto_tune_interval_minutes: int = int(os.getenv("AUTO_TUNE_INTERVAL_MINUTES", "10"))
+    
+    layout_file_path: Path = PROJECT_ROOT / "data" / "layout.json"
+    layout_example_path: Path = PROJECT_ROOT / "data" / "layout.example.json"
+
+settings = Settings()
