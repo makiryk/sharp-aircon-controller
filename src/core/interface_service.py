@@ -1,0 +1,120 @@
+"""Shared application operations for the HTTP and MCP interfaces."""
+import asyncio
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+
+from src.config import settings
+from src.core.ai_engine import validate_commands
+from src.domain.aircon import AirconControlCommand
+from src.domain.layout import FloorMapLayout
+
+
+def layout_path() -> Path:
+    return settings.layout_file_path if settings.layout_file_path.exists() else settings.layout_example_path
+
+
+def build_interface_controller(mock_mode=False):
+    # Import lazily: importing CLI also configures stdout, which must stay clean for MCP.
+    from src.adapters.echonet.client import EchonetClient
+    from src.adapters.switchbot.client import SwitchBotClient
+    from src.core.aggregator import ClimateAggregator
+    from src.core.ai_engine import GeminiDecisionEngine
+    from src.core.safety_guard import SafetyGuard
+    from src.core.scheduler import AutoAirconController
+
+    layout = FloorMapLayout.model_validate_json(layout_path().read_text(encoding="utf-8"))
+    if not mock_mode and any(d.type == "switchbot_meter" for d in layout.devices):
+        if not (settings.switchbot_token and settings.switchbot_secret):
+            raise ValueError("SwitchBot認証情報が必要です。デモには --mock を指定してください")
+    client = EchonetClient(mock_mode=mock_mode)
+    return AutoAirconController(
+        ClimateAggregator(layout, client, SwitchBotClient(mock_mode=mock_mode)),
+        GeminiDecisionEngine(mock_mode=mock_mode), SafetyGuard(), client,
+    )
+
+
+class InterfaceService:
+    def __init__(self, controller):
+        self.controller = controller
+
+    async def status(self):
+        async with self.controller._lock:
+            snapshot = await self.controller.aggregator.collect_snapshot()
+            self.controller.last_snapshot = snapshot
+            return {"snapshot": snapshot, "decision": self.controller.last_decision}
+
+    async def save_layout(self, layout: FloorMapLayout):
+        room = layout.room
+        if any(not math.isfinite(v) or v <= 0 for v in
+               (room.width_meters, room.depth_meters, room.grid_size)):
+            raise ValueError("部屋サイズとグリッド間隔は正の有限値が必要です")
+        ids = [item.id for item in [*layout.furniture, *layout.devices]]
+        if len(set(ids)) != len(ids):
+            raise ValueError("配置IDが重複しています")
+        for item in [*layout.furniture, *layout.devices]:
+            if not (math.isfinite(item.x) and math.isfinite(item.y)
+                    and 0 <= item.x <= room.width_meters and 0 <= item.y <= room.depth_meters):
+                raise ValueError("配置座標は部屋の範囲内に指定してください")
+        for item in layout.furniture:
+            if any(not math.isfinite(v) or v <= 0 for v in (item.width, item.depth)):
+                raise ValueError("家具サイズは正の有限値が必要です")
+        for item in layout.devices:
+            if not math.isfinite(item.height_meters) or item.height_meters < 0:
+                raise ValueError("設置高さが無効です")
+            if item.blow_direction_deg is not None and not math.isfinite(item.blow_direction_deg):
+                raise ValueError("吹き出し角度が無効です")
+        async with self.controller._lock:
+            path = settings.layout_file_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".json.tmp")
+            try:
+                temporary.write_text(layout.model_dump_json(indent=2), encoding="utf-8")
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self.controller.aggregator.layout = layout
+            self.controller.last_snapshot = None
+        return layout
+
+    async def control(self, command: AirconControlCommand):
+        # Validate all fields before the first device write.
+        command = command.model_copy(deep=True)
+        validate_commands(command)
+        for key, value in command.model_dump().items():
+            if value == "keep":
+                setattr(command, key, None)
+        if command.air_direction == "upper":
+            command.air_direction = "horizontal"
+        target = command.target_temperature
+        if target is not None and (not 18 <= target <= 30 or int(target) != target):
+            raise ValueError("設定温度は18〜30℃の整数で指定してください")
+        if not any(v is not None for v in command.model_dump().values()):
+            raise ValueError("変更する設定を指定してください")
+        async with self.controller._lock:
+            snapshot = await self.controller.aggregator.collect_snapshot()
+            if command.air_purifier_airflow and not snapshot.air_purifier:
+                raise ValueError("空気清浄機が見つかりません")
+            values = dict(power=command.power, mode=command.mode, temp=target,
+                          volume=command.air_volume, direction=command.air_direction)
+            if any(v is not None for v in values.values()):
+                ok = await asyncio.to_thread(self.controller.echonet_client.set_aircon_state,
+                    snapshot.aircon.ip_address or settings.sharp_aircon_ip, **values)
+                if not ok:
+                    raise RuntimeError("エアコンが設定を拒否しました")
+                self.controller.last_change_time = datetime.now(timezone.utc)
+            if command.air_purifier_airflow:
+                ok = await asyncio.to_thread(self.controller.echonet_client.set_air_purifier_state,
+                    snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip,
+                    volume=command.air_purifier_airflow)
+                if not ok:
+                    raise RuntimeError("空気清浄機が設定を拒否しました")
+                self.controller.last_change_time = datetime.now(timezone.utc)
+            self.controller.last_snapshot = None
+        return {"success": True, "message": "設定を反映しました", "commands_applied": command}
+
+    async def tune(self, force=False):
+        snapshot, decision = await self.controller.run_once(force=force)
+        return {"snapshot": snapshot, "decision": decision, "executed": decision.should_change,
+                "reasoning": decision.reasoning, "user_message": decision.user_message_ja,
+                "commands_applied": decision.commands if decision.should_change else None}

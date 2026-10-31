@@ -1,0 +1,85 @@
+import json
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp.exceptions import ToolError
+
+from src.config import settings
+from src.core.interface_service import build_interface_controller
+from src.mcp.server import create_server
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
+    controller = build_interface_controller(mock_mode=True)
+    controller.echonet_client.set_aircon_state = Mock(return_value=True)
+    return create_server(controller), controller
+
+
+def structured(result):
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, tuple):
+        return result[1]
+    return json.loads(result[0].text)
+
+
+async def test_tool_discovery_and_schemas(server):
+    mcp, _ = server
+    tools = {t.name: t for t in await mcp.list_tools()}
+    assert set(tools) == {"get_climate_metrics", "get_aircon_state", "set_aircon_mode", "get_floor_map", "run_ai_auto_tune"}
+    assert set(tools["set_aircon_mode"].inputSchema["properties"]) == {"power", "mode", "temperature", "air_volume", "air_direction"}
+    assert tools["run_ai_auto_tune"].inputSchema["properties"]["force"]["default"] is False
+
+
+async def test_all_tools(server):
+    mcp, controller = server
+    metrics = structured(await mcp.call_tool("get_climate_metrics", {}))
+    assert len(metrics["sensors"]) == 3
+    assert metrics["summary"]
+    assert metrics["vertical_temp_diff"] > 0
+    assert metrics["sensors"][0]["discomfort_index"] > 0
+    state = structured(await mcp.call_tool("get_aircon_state", {}))
+    assert state["operation_mode"] == "cool"
+    assert state["power"] == "on"
+    assert state["air_purifier"]["humidity"] == 55
+    layout = structured(await mcp.call_tool("get_floor_map", {}))
+    assert layout == controller.aggregator.layout.model_dump()
+    result = structured(await mcp.call_tool("set_aircon_mode", {"power":"off", "temperature":26}))
+    assert result["success"]
+    controller.echonet_client.set_aircon_state.assert_called_once_with(
+        "", power="off", mode=None, temp=26, volume=None, direction=None)
+    controller.run_once = AsyncMock(wraps=controller.run_once)
+    tune = structured(await mcp.call_tool("run_ai_auto_tune", {}))
+    controller.run_once.assert_awaited_once_with(force=False)
+    assert tune["reasoning"]
+    assert tune["user_message"]
+    await mcp.call_tool("run_ai_auto_tune", {"force":True})
+    assert controller.run_once.call_args.kwargs == {"force":True}
+
+
+@pytest.mark.parametrize("values", [{"mode":"invalid"}, {"temperature":26.5}, {"temperature":100}])
+async def test_rejected_control(server, values):
+    mcp, controller = server
+    with pytest.raises(ToolError, match="Invalid|整数"):
+        await mcp.call_tool("set_aircon_mode", values)
+    controller.echonet_client.set_aircon_state.assert_not_called()
+
+
+@pytest.mark.parametrize("entry", [["-m", "src.mcp.server"], ["src/mcp/server.py"]])
+async def test_stdio_real_client_handshake(entry):
+    root = Path(__file__).resolve().parents[1]
+    params = StdioServerParameters(command=sys.executable, args=[*entry,"--mock"], cwd=str(root))
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+            assert len(tools.tools) == 5
+            result = await session.call_tool("get_climate_metrics", {})
+            assert not result.isError
+            assert len(json.loads(result.content[0].text)["sensors"]) == 3

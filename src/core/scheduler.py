@@ -22,6 +22,7 @@ class AutoAirconController:
         self.safety_guard, self.echonet_client = safety_guard, echonet_client
         self.last_change_time = None
         self.last_snapshot = None
+        self.last_decision = None
         self._last_control_snapshot = None
         self._lock = asyncio.Lock()
 
@@ -74,6 +75,7 @@ class AutoAirconController:
                     if not ok:
                         raise RuntimeError("Air purifier command rejected")
                     self.last_change_time = datetime.now(timezone.utc)
+            self.last_decision = decision
             return snapshot, decision
 
     async def start_loop(self, interval_minutes=10, stop_event: Optional[asyncio.Event] = None):

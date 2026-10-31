@@ -1,0 +1,1 @@
+"""Floor map web application."""

@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "sharp-aircon": {
+      "command": "C:\\cloud\\repo\\sharp-aircon-controller\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "src.mcp.server"
+      ],
+      "env": {
+        "PYTHONPATH": "C:\\cloud\\repo\\sharp-aircon-controller",
+        "GEMINI_API_KEY": "YOUR_GEMINI_API_KEY",
+        "SWITCHBOT_TOKEN": "YOUR_SWITCHBOT_TOKEN",
+        "SWITCHBOT_SECRET": "YOUR_SWITCHBOT_SECRET"
+      }
+    }
+  }
+}

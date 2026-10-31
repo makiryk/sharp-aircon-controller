@@ -1,0 +1,105 @@
+/* Canvas coordinates are metres; sensor IDW uses p=2 and exact-point sampling. */
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('floor-map'), ctx = canvas.getContext('2d');
+let layout, snapshot, selected, dragging, viewport, dirty = false, heatDirty = true;
+const heat = document.createElement('canvas'), heatCtx = heat.getContext('2d');
+let noticeTimer;
+const modes = {cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動',horizontal:'水平',lower:'下向き',upper:'上向き',silent:'静音',low:'弱',med:'中',high:'強'};
+const fmt = n => Number.isFinite(n) ? n.toFixed(1) : '—';
+function notice(message, error=false) {
+  $('notice').textContent=message; $('notice').classList.toggle('error',error); $('notice').style.display='block';
+  clearTimeout(noticeTimer); noticeTimer=setTimeout(()=>$('notice').style.display='none',6000);
+}
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if (!response.ok) { const data=await response.json().catch(()=>({})); throw new Error(typeof data.detail==='string'?data.detail:`処理に失敗しました (${response.status})`); }
+  return response.json();
+}
+async function busy(button, action) {button.disabled=true;try {await action();}catch(e){notice(e.message,true);}finally{button.disabled=false;}}
+function resize() {
+  const box=canvas.getBoundingClientRect(), dpr=window.devicePixelRatio||1;
+  canvas.width=Math.round(box.width*dpr); canvas.height=Math.round(box.height*dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  if(!layout)return;
+  const scale=Math.min((box.width-64)/layout.room.width_meters,(box.height-64)/layout.room.depth_meters);
+  viewport={scale,x:(box.width-layout.room.width_meters*scale)/2,y:(box.height-layout.room.depth_meters*scale)/2,w:box.width,h:box.height};
+  heatDirty=true;
+}
+function point(x,y){return [viewport.x+x*viewport.scale,viewport.y+y*viewport.scale];}
+function sensors() {
+  return (snapshot?.sensors||[]).map(s=>{const d=layout.devices.find(d=>d.id===s.device_id);return {...s,x:d?.x??s.x,y:d?.y??s.y};}).filter(s=>[s.x,s.y,s.temperature].every(Number.isFinite));
+}
+function idw(x,y, samples) {
+  let total=0, weight=0;
+  for(const s of samples){const d2=(x-s.x)**2+(y-s.y)**2;if(d2<1e-10)return s.temperature;const w=1/d2;total+=s.temperature*w;weight+=w;}
+  return weight?total/weight:null;
+}
+function color(t){
+  const stops=[[22,[58,129,246]],[24,[78,216,201]],[25,[119,211,126]],[27,[237,218,88]],[28,[237,100,81]]];
+  if(t<=22)return stops[0][1];
+  for(let i=1;i<stops.length;i++)if(t<=stops[i][0]){const [a,ca]=stops[i-1],[b,cb]=stops[i],f=(t-a)/(b-a);return ca.map((v,j)=>Math.round(v+(cb[j]-v)*f));}
+  return stops.at(-1)[1];
+}
+function rebuildHeat(){
+  heat.width=120;heat.height=Math.max(1,Math.round(120*layout.room.depth_meters/layout.room.width_meters));
+  const samples=sensors();if(!samples.length){heatCtx.clearRect(0,0,heat.width,heat.height);heatDirty=false;return;}
+  const img=heatCtx.createImageData(heat.width,heat.height);
+  for(let y=0;y<heat.height;y++)for(let x=0;x<heat.width;x++){const rgb=color(idw(x/(heat.width-1)*layout.room.width_meters,y/Math.max(1,heat.height-1)*layout.room.depth_meters,samples));const k=(y*heat.width+x)*4;img.data.set([...rgb,102],k);}
+  heatCtx.putImageData(img,0,0);heatDirty=false;
+}
+function text(value,x,y,color='#e6edf4',size=11){ctx.fillStyle=color;ctx.font=`${size}px system-ui`;ctx.fillText(value,x,y);}
+function render(time){
+  requestAnimationFrame(render);if(!viewport||!layout)return;
+  const v=viewport,r=layout.room,w=r.width_meters*v.scale,h=r.depth_meters*v.scale;
+  ctx.clearRect(0,0,v.w,v.h);ctx.save();ctx.beginPath();ctx.rect(v.x,v.y,w,h);ctx.clip();
+  ctx.fillStyle='#1a2935';ctx.fillRect(v.x,v.y,w,h);
+  if($('heatmap').checked){if(heatDirty)rebuildHeat();ctx.drawImage(heat,v.x,v.y,w,h);}
+  ctx.strokeStyle='#b4cee21c';ctx.lineWidth=1;ctx.beginPath();
+  const step=Math.max(r.grid_size,r.width_meters/200,r.depth_meters/200);
+  for(let x=0;x<=r.width_meters;x+=step){let [px]=point(x,0);ctx.moveTo(px,v.y);ctx.lineTo(px,v.y+h);}
+  for(let y=0;y<=r.depth_meters;y+=step){let [,py]=point(0,y);ctx.moveTo(v.x,py);ctx.lineTo(v.x+w,py);}ctx.stroke();
+  for(const f of layout.furniture){const [x,y]=point(f.x,f.y),fw=f.width*v.scale,fh=f.depth*v.scale;ctx.fillStyle=f.type==='window'?'#8dd9ee99':'#283b4be0';ctx.strokeStyle=selected===f?'#8affdf':f.is_human_presence_zone?'#70c9b7':'#7f95a7';ctx.lineWidth=selected===f?2:1;ctx.beginPath();ctx.roundRect(x,y,fw,fh,Math.min(9,fw/3,fh/3));ctx.fill();ctx.stroke();if(f.type==='sofa'){ctx.strokeRect(x+5,y+5,Math.max(1,fw-10),Math.max(1,fh/3));}text(f.name,x+7,y+Math.min(fh-5,fh/2+5));}
+  if(snapshot?.aircon?.is_on&&$('airflow').checked){
+    const offsets={horizontal:0,upper:-18,lower:28,auto:Math.sin(time/1800)*20};
+    for(const d of layout.devices.filter(d=>d.type==='sharp_aircon')){const base=(d.blow_direction_deg??90)+(offsets[snapshot.aircon.air_direction]??0),speed={silent:.35,low:.5,med:.8,high:1.2,auto:.7}[snapshot.aircon.air_volume]??.7;
+      for(let i=0;i<36;i++){const progress=((time/2600*speed+i/36)%1),angle=(base+(i%5-2)*9)*Math.PI/180,distance=progress*2.6;const [x,y]=point(d.x+Math.sin(angle)*distance,d.y-Math.cos(angle)*distance);ctx.strokeStyle=`rgba(152,242,236,${(1-progress)*.7})`;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-Math.sin(angle)*10,y+Math.cos(angle)*10);ctx.stroke();}
+    }
+  }
+  for(const d of layout.devices){const [x,y]=point(d.x,d.y);ctx.fillStyle=d.type==='sharp_aircon'?'#8ee5dc':d.type==='sharp_air_purifier'?'#d4dce7':'#ffda8c';ctx.strokeStyle=selected===d?'#ffffff':'#17232f';ctx.lineWidth=3;ctx.beginPath();ctx.roundRect(x-12,y-12,24,24,6);ctx.fill();ctx.stroke();text(d.type==='sharp_aircon'?'AC':d.type==='sharp_air_purifier'?'AP':'S',x-8,y+4,'#13242e',10);}
+  // Badges remain inside the room, including for devices at the wall.
+  for(const s of sensors()){const [x,y]=point(s.x,s.y),bx=Math.min(Math.max(x+17,v.x+3),v.x+w-106),by=Math.min(Math.max(y-27,v.y+3),v.y+h-28);ctx.fillStyle='#101c2aee';ctx.beginPath();ctx.roundRect(bx,by,103,25,6);ctx.fill();text(`${fmt(s.temperature)}℃ / ${Math.round(s.humidity)}%`,bx+6,by+17);}
+  ctx.restore();ctx.strokeStyle='#7a95a6';ctx.lineWidth=2;ctx.strokeRect(v.x,v.y,w,h);text('0 m',v.x,v.y-12,'#91a6b9');text(`${r.width_meters} m`,v.x+w-30,v.y-12,'#91a6b9');text(`${r.depth_meters} m`,v.x+4,v.y+h+20,'#91a6b9');
+}
+function locationOf(event){const rect=canvas.getBoundingClientRect();return {x:(event.clientX-rect.left-viewport.x)/viewport.scale,y:(event.clientY-rect.top-viewport.y)/viewport.scale};}
+function markDirty(){dirty=true;heatDirty=true;$('save').textContent='レイアウト保存 • 未保存';}
+function clampItem(item){item.x=Math.max(0,Math.min(layout.room.width_meters-(item.width?Math.min(item.width,layout.room.width_meters):0),item.x));item.y=Math.max(0,Math.min(layout.room.depth_meters-(item.depth?Math.min(item.depth,layout.room.depth_meters):0),item.y));}
+canvas.addEventListener('pointerdown',e=>{
+  if(!viewport)return;const p=locationOf(e),radius=18/viewport.scale;
+  const item=[...layout.devices].reverse().find(d=>Math.hypot(d.x-p.x,d.y-p.y)<radius)||[...layout.furniture].reverse().find(f=>p.x>=f.x&&p.x<=f.x+f.width&&p.y>=f.y&&p.y<=f.y+f.depth);
+  if(!item)return;selected=item;dragging={id:e.pointerId,dx:p.x-item.x,dy:p.y-item.y,item};canvas.setPointerCapture(e.pointerId);showSelection();
+});
+canvas.addEventListener('pointermove',e=>{if(!dragging||e.pointerId!==dragging.id)return;const p=locationOf(e),d=dragging.item;d.x=Math.round((p.x-dragging.dx)*10)/10;d.y=Math.round((p.y-dragging.dy)*10)/10;clampItem(d);markDirty();});
+function stopDrag(){if(dragging){dragging=null;showSelection();}}
+canvas.addEventListener('pointerup',stopDrag);canvas.addEventListener('pointercancel',stopDrag);canvas.addEventListener('lostpointercapture',stopDrag);
+function showSelection(){if(!selected)return;$('selection').hidden=false;$('selected-title').textContent=selected.name;$('item-name').value=selected.name;$('item-x').value=selected.x;$('item-y').value=selected.y;const furniture='width'in selected;$('furniture-fields').hidden=!furniture;$('device-fields').hidden=furniture;
+  if(furniture){$('item-width').value=selected.width;$('item-depth').value=selected.depth;$('human-zone').checked=selected.is_human_presence_zone;$('solar-zone').checked=selected.has_solar_radiation;}
+  else{$('item-height').value=selected.height_level;$('item-angle').value=selected.blow_direction_deg??90;$('primary-human').checked=selected.is_primary_human_point;}
+}
+$('apply-item').onclick=()=>{if(!selected)return;const x=Number($('item-x').value),y=Number($('item-y').value),width=Number($('item-width').value),depth=Number($('item-depth').value);if(!Number.isFinite(x)||!Number.isFinite(y)||('width'in selected&&(!(width>0)||!(depth>0))))return notice('有効な座標・サイズを入力してください',true);Object.assign(selected,{name:$('item-name').value,x,y});if('width'in selected)Object.assign(selected,{width,depth,is_human_presence_zone:$('human-zone').checked,has_solar_radiation:$('solar-zone').checked});else{const level=$('item-height').value;Object.assign(selected,{height_level:level,height_meters:{floor:.2,seating:.8,standing:1.5,ceiling:2.3}[level],blow_direction_deg:Number($('item-angle').value),is_primary_human_point:$('primary-human').checked});}clampItem(selected);markDirty();showSelection();};
+$('resize-room').onclick=()=>{const w=Number($('room-width').value),d=Number($('room-depth').value);if(!Number.isFinite(w)||!Number.isFinite(d)||w<1||d<1||w>50||d>50)return notice('部屋サイズは1〜50mで指定してください',true);layout.room.width_meters=w;layout.room.depth_meters=d;[...layout.furniture,...layout.devices].forEach(clampItem);resize();markDirty();};
+$('add-furniture').onclick=()=>{if(!layout)return;const type=$('furniture-type'),item={id:`furniture_${Date.now()}`,type:type.value,name:type.selectedOptions[0].textContent,x:1,y:1,width:1.2,depth:.8,is_human_presence_zone:false,has_solar_radiation:false};layout.furniture.push(item);clampItem(item);selected=item;showSelection();markDirty();};
+$('save').onclick=()=>busy($('save'),async()=>{const data=await api('/api/layout',layout);layout=data;selected=null;$('selection').hidden=true;dirty=false;$('save').textContent='レイアウト保存';$('room-title').textContent=layout.room.name;heatDirty=true;notice('レイアウトを保存しました');await poll();});
+function updateStatus(data){snapshot=data.snapshot;heatDirty=true;const s=snapshot,a=s.aircon;$('human-temp').textContent=fmt(s.human_zone_temp);$('human-humidity').textContent=`/ ${fmt(s.human_zone_humidity)}%`;$('stratification').textContent=`${fmt(s.vertical_temp_diff)}℃`;$('di').textContent=fmt(s.human_zone_di);$('power').textContent=a.is_on?'ON':'OFF';
+  const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['モード',modes[a.operation_mode]||a.operation_mode],['設定温度',`${fmt(a.target_temperature)}℃`],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
+  if(data.decision){$('ai-message').textContent=data.decision.user_message_ja;$('ai-reasoning').textContent=data.decision.reasoning;}
+  $('sensor-list').replaceChildren();for(const sensor of s.sensors){const div=document.createElement('div'),name=document.createElement('strong'),value=document.createElement('span');div.className='sensor';name.textContent=sensor.name;value.textContent=`${fmt(sensor.temperature)}℃ · ${fmt(sensor.humidity)}% · DI ${fmt(sensor.heat_index)}`;div.append(name,value);$('sensor-list').append(div);}$('updated').textContent=`測定 ${new Date(s.timestamp).toLocaleTimeString('ja-JP')}`;
+}
+async function poll(){try{const data=await api('/api/status');updateStatus(data);$('connection').textContent='● リアルタイム監視中';}catch(e){$('connection').textContent='接続エラー • 再試行中';$('updated').textContent='表示値は最終取得時点の値です';}}
+$('tune').onclick=()=>busy($('tune'),async()=>{const result=await api('/api/ai/tune',{});updateStatus(result);notice(result.executed?'AI診断と制御を実行しました':'AI診断完了：設定を維持します');await poll();});
+$('control-form').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const values=Object.fromEntries(new FormData(e.target));values.target_temperature=Number(values.target_temperature);await api('/api/aircon/control',values);notice('設定を反映しました');await poll();});};
+new ResizeObserver(resize).observe(canvas);
+window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
+async function start(){try{layout=await api('/api/layout');$('room-title').textContent=layout.room.name;$('room-width').value=layout.room.width_meters;$('room-depth').value=layout.room.depth_meters;document.querySelector('.section-heading .pill').textContent=`${layout.room.grid_size} m グリッド`;resize();await poll();}catch(e){notice(e.message,true);}finally{setTimeout(pollLoop,3000);}}
+async function pollLoop(){await poll();setTimeout(pollLoop,3000);}
+requestAnimationFrame(render);start();
