@@ -41,9 +41,9 @@ def validate_commands(command):
 
 class GeminiDecisionEngine:
     def __init__(self, api_key: Optional[str] = None, mock_mode: bool = False,
-                 model_name: str = "gemini-2.5-flash"):
+                 model_name: Optional[str] = None):
         self.api_key = settings.gemini_api_key if api_key is None else api_key
-        self.mock_mode, self.model_name = mock_mode, model_name
+        self.mock_mode, self.model_name = mock_mode, model_name or settings.gemini_model
 
     async def evaluate_climate(self, snapshot: ClimateSpatialSnapshot,
                                user_preference: Optional[dict] = None) -> AIControlDecision:

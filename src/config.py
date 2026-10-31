@@ -9,6 +9,9 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 class Settings(BaseModel):
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+    # 無料枠: flash-lite は 1 日 500 回（Flash は 20 回）。エアコン2台×10分間隔で約 288 回/日。
+    # gemini-2.5-* は新規ユーザーには 404。上限（429）時はルールベース推論に切り替わる。
+    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     switchbot_token: str = os.getenv("SWITCHBOT_TOKEN", "")
     switchbot_secret: str = os.getenv("SWITCHBOT_SECRET", "")
     sharp_aircon_ip: str = os.getenv("SHARP_AIRCON_IP", "")

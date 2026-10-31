@@ -44,8 +44,12 @@ class SwitchBotClient:
         if self.mock_mode:
             return {"temperature": 24.5, "humidity": 55, "battery": 98}
         body = self._request("GET", device_id, "status")
-        values = {key: float(body[key]) for key in ("temperature", "humidity", "battery")}
-        if not all(math.isfinite(v) for v in values.values()) or not 0 <= values['humidity'] <= 100 or not 0 <= values['battery'] <= 100:
+        # Hub 2 has a temperature/humidity sensor but no battery, so "battery" is optional.
+        values = {key: float(body[key]) for key in ("temperature", "humidity", "battery") if key in body}
+        if "temperature" not in values or "humidity" not in values:
+            raise ValueError("SwitchBot device reports no temperature/humidity")
+        if not all(math.isfinite(v) for v in values.values()) or not 0 <= values['humidity'] <= 100 \
+                or not 0 <= values.get('battery', 100) <= 100:
             raise ValueError("Invalid SwitchBot measurement")
         return values
 
