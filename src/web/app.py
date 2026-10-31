@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import logging
+import math
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -26,6 +27,10 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
     手動操作と自動運転を同じプロセス・同じコントローラーに置くことで、変更履歴（チャタリング防止）、
     制御の排他、UDP 3610 の利用、レイアウトの更新が一つにまとまる。別プロセスの daemon と併用しない。
     """
+    if auto_interval_minutes is not None and not (math.isfinite(auto_interval_minutes) and auto_interval_minutes > 0):
+        # Fail at startup: otherwise the web UI would run while auto control silently never starts.
+        raise ValueError("自動運転の間隔は正の有限値（分）で指定してください（0 で無効）")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         stop, task = asyncio.Event(), None
@@ -90,5 +95,6 @@ if __name__ == "__main__":
                         help="自動運転の間隔（分）。0 なら自動運転しない（手動操作のみ）")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    uvicorn.run(create_app(mock_mode=args.mock, auto_interval_minutes=args.auto_interval or None),
+    uvicorn.run(create_app(mock_mode=args.mock,
+                           auto_interval_minutes=None if args.auto_interval == 0 else args.auto_interval),
                 host=args.host, port=args.port)

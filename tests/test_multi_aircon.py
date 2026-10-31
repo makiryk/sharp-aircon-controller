@@ -149,6 +149,20 @@ async def test_shared_purifier_change_does_not_block_the_other_aircon():
     assert [c.args[0] for c in ctl.echonet_client.set_aircon_state.call_args_list] == ["10.9.0.4"]
 
 
+async def test_aircon_interval_does_not_block_the_purifier():
+    ctl = two_unit_controller()
+    ctl.echonet_client.set_air_purifier_state.return_value = True
+    ctl.record_change("ac_a")  # ac_a was just changed, the purifier was not
+    ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=[decision(air_volume="low", air_purifier_airflow="med"),
+                                                            decision()])
+    results = await ctl.run_all()
+    a = results[0][1]
+    assert a.should_change and a.commands.air_volume is None and a.commands.air_purifier_airflow == "med"
+    assert "チャタリング防止インターバル待機中" in a.reasoning
+    ctl.echonet_client.set_air_purifier_state.assert_called_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
 async def test_deadband_baseline_only_moves_on_successful_writes():
     ctl = two_unit_controller()
     ctl.echonet_client.set_aircon_state.return_value = False

@@ -118,6 +118,13 @@ def test_auto_tune_loop_runs_inside_the_web_process(tmp_path, monkeypatch):
     assert started["stopped"]
 
 
+@pytest.mark.parametrize("interval", [-1, 0, float("nan"), float("inf")])
+def test_invalid_auto_interval_fails_at_startup(tmp_path, monkeypatch, interval):
+    monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
+    with pytest.raises(ValueError, match="正の有限値"):
+        create_app(build_interface_controller(mock_mode=True), auto_interval_minutes=interval)
+
+
 def test_create_mock_without_injected_controller(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
     with TestClient(create_app(mock_mode=True)) as client:

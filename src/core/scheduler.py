@@ -93,8 +93,12 @@ class AutoAirconController:
             decision.commands.air_direction = "horizontal"
         # The aircon's own history gates this decision; a shared purifier is gated by its own history below,
         # so a purifier change made for another unit never blocks this aircon.
-        decision = self.safety_guard.filter_decision(decision, snapshot.aircon, self.last_change_times.get(key), force)
+        # Bounds/validation from SafetyGuard; the anti-chattering interval is applied here per device, so an
+        # aircon waiting out its interval does not also hold back the purifier (and vice versa).
+        decision = self.safety_guard.filter_decision(decision, snapshot.aircon, None, force)
         aircon_fields = ("power", "mode", "target_temperature", "air_volume", "air_direction")
+        if not force and self._recently_changed(key):
+            self._drop(decision, aircon_fields, "チャタリング防止インターバル待機中")
         if snapshot.aircon.stale:
             self._drop(decision, aircon_fields, "エアコンの最新状態を取得できないため操作しません")
         purifier = snapshot.air_purifier

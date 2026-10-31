@@ -92,22 +92,25 @@ $('add-furniture').onclick=()=>{if(!layout)return;const type=$('furniture-type')
 $('save').onclick=()=>busy($('save'),async()=>{const data=await api('/api/layout',layout);layout=data;selected=null;$('selection').hidden=true;dirty=false;$('save').textContent='レイアウト保存';$('room-title').textContent=layout.room.name;heatDirty=true;notice('レイアウトを保存しました');await poll();});
 // 複数台のエアコン: snapshot.aircons を選択肢にし、表示と手動操作の対象を切り替える
 const aircons=()=>snapshot?.aircons?.length?snapshot.aircons:(snapshot?.aircon?[snapshot.aircon]:[]);
-const unitFor=id=>aircons().find(a=>a.device_id===id)||(aircons().length===1?aircons()[0]:null);
+// 構成台数（レイアウト）で複数台かを判断する。応答した台数で判断すると、1台が欠けたときに取り違える
+const configuredAircons=()=>(layout?.devices||[]).filter(d=>d.type==='sharp_aircon').length;
+// 状態は ID の一致だけで引く（欠測の機器に別の機器の状態を当てない）。ID の無い旧形式の単一台だけ例外
+const unitFor=id=>aircons().find(a=>a.device_id===id)||(configuredAircons()<=1&&aircons().length===1&&!aircons()[0].device_id?aircons()[0]:null);
 function airconPicker(){let sel=$('aircon-select');if(!sel){sel=document.createElement('select');sel.id='aircon-select';sel.setAttribute('aria-label','対象のエアコン');sel.onchange=()=>lastStatus&&updateStatus(lastStatus);$('aircon-state').before(sel);}
   const units=aircons(),keep=sel.value,ids=units.map(a=>a.device_id??'').join('|');if(sel.dataset.ids!==ids){sel.replaceChildren(...units.map(a=>{const o=document.createElement('option');o.value=a.device_id??'';o.textContent=a.name||a.device_id||a.ip_address||'エアコン';return o;}));sel.dataset.ids=ids;if(units.some(a=>(a.device_id??'')===keep))sel.value=keep;}
-  sel.hidden=units.length<2;return units.find(a=>(a.device_id??'')===sel.value)||units[0];}
+  sel.hidden=configuredAircons()<2;return units.find(a=>(a.device_id??'')===sel.value)||units[0];}
 let lastStatus=null;
 function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=true;const s=snapshot,a=airconPicker();$('human-temp').textContent=fmt(s.human_zone_temp);$('human-humidity').textContent=`/ ${fmt(s.human_zone_humidity)}%`;$('stratification').textContent=`${fmt(s.vertical_temp_diff)}℃`;$('di').textContent=fmt(s.human_zone_di);$('power').textContent=a.is_on?'ON':'OFF';
   const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['モード',modes[a.operation_mode]||a.operation_mode],['設定温度',`${fmt(a.target_temperature)}℃`],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
   // 複数台では選択中の機器の判断だけを出す（他の機器の判断を取り違えない）。単一台は従来どおり。
-  const multi=aircons().length>1,dec=multi?data.decisions?.[a?.device_id]:(data.decision||(a&&data.decisions?.[a.device_id]));
+  const multi=configuredAircons()>1,dec=multi?data.decisions?.[a?.device_id]:(data.decision||(a&&data.decisions?.[a.device_id]));
   if(dec){$('ai-message').textContent=dec.user_message_ja;$('ai-reasoning').textContent=dec.reasoning;}
   else if(multi){$('ai-message').textContent='このエアコンはまだ評価されていません';$('ai-reasoning').textContent='';}
   $('sensor-list').replaceChildren();for(const sensor of s.sensors){const div=document.createElement('div'),name=document.createElement('strong'),value=document.createElement('span');div.className='sensor';name.textContent=sensor.name;value.textContent=`${fmt(sensor.temperature)}℃ · ${fmt(sensor.humidity)}% · DI ${fmt(sensor.heat_index)}`;div.append(name,value);$('sensor-list').append(div);}$('updated').textContent=`測定 ${new Date(s.timestamp).toLocaleTimeString('ja-JP')}`;
 }
 async function poll(){try{const data=await api('/api/status');updateStatus(data);$('connection').textContent='● リアルタイム監視中';}catch(e){$('connection').textContent='接続エラー • 再試行中';$('updated').textContent='表示値は最終取得時点の値です';}}
 $('tune').onclick=()=>busy($('tune'),async()=>{const result=await api('/api/ai/tune',{});notice(result.executed?'AI診断と制御を実行しました':'AI診断完了：設定を維持します');await poll();});
-$('control-form').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const values=Object.fromEntries(new FormData(e.target));values.target_temperature=Number(values.target_temperature);const id=$('aircon-select')?.value;await api('/api/aircon/control'+(aircons().length>1&&id?`?device_id=${encodeURIComponent(id)}`:''),values);notice('設定を反映しました');await poll();});};
+$('control-form').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const values=Object.fromEntries(new FormData(e.target));values.target_temperature=Number(values.target_temperature);const id=$('aircon-select')?.value;await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),values);notice('設定を反映しました');await poll();});};
 new ResizeObserver(resize).observe(canvas);
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
 async function start(){try{layout=await api('/api/layout');$('room-title').textContent=layout.room.name;$('room-width').value=layout.room.width_meters;$('room-depth').value=layout.room.depth_meters;document.querySelector('.section-heading .pill').textContent=`${layout.room.grid_size} m グリッド`;resize();await poll();}catch(e){notice(e.message,true);}finally{setTimeout(pollLoop,3000);}}
