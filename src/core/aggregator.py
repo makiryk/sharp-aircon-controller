@@ -1,0 +1,98 @@
+"""Merge live measurements with layout metadata; never reuse expired data."""
+import asyncio
+import logging
+import math
+from datetime import datetime, timedelta, timezone
+from statistics import mean
+from src.config import settings
+from src.domain.climate import ClimateSpatialSnapshot, SensorMetric, calculate_discomfort_index
+
+logger = logging.getLogger(__name__)
+
+
+class ClimateAggregator:
+    MAX_AGE = timedelta(minutes=15)
+
+    def __init__(self, layout, echonet_client, switchbot_client):
+        self.layout = layout
+        self.echonet_client = echonet_client
+        self.switchbot_client = switchbot_client
+        self._cache = {}
+
+    @staticmethod
+    def _timestamp(value, now):
+        if value is None:
+            return now
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value
+
+    async def _collect(self, device):
+        now = datetime.now(timezone.utc)
+        try:
+            if device.type == "sharp_aircon":
+                value = await asyncio.to_thread(self.echonet_client.get_aircon_state,
+                    device.ip_address or settings.sharp_aircon_ip)
+                temp, humidity = value.internal_temperature, None
+            elif device.type == "sharp_air_purifier":
+                value = await asyncio.to_thread(self.echonet_client.get_air_purifier_state,
+                    device.ip_address or settings.sharp_air_purifier_ip)
+                temp, humidity = value.temperature, value.humidity
+            elif device.type == "switchbot_meter":
+                value = await asyncio.to_thread(self.switchbot_client.get_meter_status, device.device_id or device.id)
+                temp, humidity = value["temperature"], value["humidity"]
+            else:
+                return None
+            timestamp = self._timestamp(value.get("timestamp") if isinstance(value, dict) else getattr(value, "timestamp", None), now)
+            if now - timestamp >= self.MAX_AGE or timestamp > now + timedelta(seconds=60):
+                raise ValueError("Stale or future measurement")
+            for measurement in (temp, humidity):
+                if measurement is not None and not math.isfinite(measurement):
+                    raise ValueError("Non-finite measurement")
+            if humidity is not None and not 0 <= humidity <= 100:
+                raise ValueError("Humidity outside 0..100")
+            result = (device, value, temp, humidity, timestamp)
+            self._cache[device.id] = result
+            return result
+        except Exception as exc:
+            logger.warning("Sensor %s unavailable: %s", device.id, exc)
+            cached = self._cache.get(device.id)
+            if cached and now - cached[4] < self.MAX_AGE:
+                return (device, *cached[1:])
+            return None
+
+    async def collect_snapshot(self) -> ClimateSpatialSnapshot:
+        readings = [r for r in await asyncio.gather(*(self._collect(d) for d in self.layout.devices)) if r]
+        aircons = [r[1] for r in readings if r[0].type == "sharp_aircon"]
+        purifiers = [r[1] for r in readings if r[0].type == "sharp_air_purifier"]
+        if not aircons:
+            raise RuntimeError("No fresh aircon state available")
+        humidity_sources = [r[3] for r in readings if r[3] is not None]
+        if not humidity_sources:
+            raise RuntimeError("No fresh humidity measurement available")
+        fallback_humidity = mean(humidity_sources)
+        sensors = []
+        for device, _, temp, humidity, timestamp in readings:
+            if temp is None:
+                continue
+            if humidity is None:
+                logger.warning("Sensor %s humidity estimated from other sensors", device.id)
+                humidity = fallback_humidity
+            furniture = [f for f in self.layout.furniture if f.x <= device.x <= f.x + f.width and f.y <= device.y <= f.y + f.depth]
+            sensors.append(SensorMetric(device.id, device.name, temp, humidity,
+                calculate_discomfort_index(temp, humidity), device.x, device.y, device.height_meters,
+                device.height_level, device.is_primary_human_point or any(f.is_human_presence_zone for f in furniture),
+                any(f.has_solar_radiation for f in furniture), timestamp))
+        if not sensors:
+            raise RuntimeError("No fresh temperature measurement available")
+        human = [s for s in sensors if s.is_human_point] or [s for s in sensors if s.height_level == "seating"] or sensors
+        seating = [s.temperature for s in sensors if s.height_level == "seating"]
+        ceiling = [s.temperature for s in sensors if s.height_level == "ceiling"]
+        temp, humidity = mean(s.temperature for s in human), mean(s.humidity for s in human)
+        return ClimateSpatialSnapshot(timestamp=datetime.now(timezone.utc), sensors=sensors, aircon=aircons[0],
+            air_purifier=purifiers[0] if purifiers else None, outdoor_temperature=aircons[0].outdoor_temperature,
+            temp_min=min(s.temperature for s in sensors), temp_max=max(s.temperature for s in sensors),
+            vertical_temp_diff=mean(ceiling) - mean(seating) if ceiling and seating else 0.0,
+            human_zone_temp=temp, human_zone_humidity=humidity, human_zone_di=calculate_discomfort_index(temp, humidity))
