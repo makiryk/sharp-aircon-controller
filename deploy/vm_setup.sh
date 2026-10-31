@@ -27,6 +27,9 @@ echo "== Tailscale（ログインは別途 tailscale up。--accept-routes は付
 if ! command -v tailscale >/dev/null; then
     curl -fsSL https://tailscale.com/install.sh | sh
 fi
+# tailnet の DNS（Pi-hole など自宅の機器）が落ちていると VM の名前解決が全部止まり、
+# docker build もできなくなる（2026-11-01 に発生）。VM は OCI の DNS だけを使う。
+tailscale set --accept-dns=false 2>/dev/null || true
 
 echo "== iptables（OCI のイメージは 22 以外を REJECT するので、IKE と ESP を REJECT の前に入れる）"
 allow() {
