@@ -1,5 +1,5 @@
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 class RoomDimension(BaseModel):
     name: str = "リビング"
@@ -34,7 +34,74 @@ class DeviceItem(BaseModel):
     # 未指定のエアコンは全センサーを使う。
     zone: Optional[str] = None
 
+class FloorDimension(BaseModel):
+    name: str = "フロア全体"
+    width_meters: float = 12.0
+    depth_meters: float = 8.0
+    grid_size: float = 0.5
+
+
+class RoomArea(BaseModel):
+    id: str
+    name: str
+    x: float
+    y: float
+    width: float
+    depth: float
+    zone: str = ""
+
+
+class WallItem(BaseModel):
+    id: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    thickness: float = 0.1
+
+
 class FloorMapLayout(BaseModel):
-    room: RoomDimension = Field(default_factory=RoomDimension)
+    floor: FloorDimension = Field(default_factory=FloorDimension)
+    rooms: List[RoomArea] = Field(default_factory=list)
+    walls: List[WallItem] = Field(default_factory=list)
     furniture: List[FurnitureItem] = Field(default_factory=list)
     devices: List[DeviceItem] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_legacy_room(cls, data):
+        if not isinstance(data, dict) or "room" not in data:
+            return data
+
+        # Validate with the original model to retain its defaults and accepted inputs.
+        room = RoomDimension.model_validate(data["room"])
+        if data.get("rooms"):
+            # Existing API clients may submit both representations. Do not hide
+            # invalid legacy dimensions behind the authoritative rooms list.
+            if room.width_meters <= 0 or room.depth_meters <= 0 or room.grid_size <= 0:
+                raise ValueError("room dimensions and grid_size must be positive")
+            return data
+        migrated = dict(data)
+        migrated["floor"] = FloorDimension(
+            width_meters=room.width_meters,
+            depth_meters=room.depth_meters,
+            grid_size=room.grid_size,
+        )
+        legacy_room = data["room"]
+        name = legacy_room.get("name", "メインルーム") if isinstance(legacy_room, dict) else room.name
+        migrated["rooms"] = [RoomArea(
+            id="room_1", name=name, x=0.0, y=0.0,
+            width=room.width_meters, depth=room.depth_meters, zone="",
+        )]
+        return migrated
+
+    @computed_field
+    @property
+    def room(self) -> RoomDimension:
+        if self.rooms:
+            room = self.rooms[0]
+            return RoomDimension(
+                name=room.name, width_meters=room.width, depth_meters=room.depth,
+                grid_size=self.floor.grid_size,
+            )
+        return RoomDimension(**self.floor.model_dump())
