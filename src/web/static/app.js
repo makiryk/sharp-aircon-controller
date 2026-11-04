@@ -43,14 +43,19 @@ function color(t){
   for(let i=1;i<stops.length;i++)if(t<=stops[i][0]){const [a,ca]=stops[i-1],[b,cb]=stops[i],f=(t-a)/(b-a);return ca.map((v,j)=>Math.round(v+(cb[j]-v)*f));}
   return stops.at(-1)[1];
 }
+// センサーの所属部屋を一意に決める。矩形内を優先し、矩形外のときだけ zone 一致で割り当てる
+function roomForSensor(s,rooms){
+  return rooms.find(r=>r.x<=s.x&&s.x<r.x+r.width&&r.y<=s.y&&s.y<r.y+r.depth)||(s.zone?rooms.find(r=>r.zone&&r.zone===s.zone):undefined);
+}
 function rebuildHeat(){
   const f=floorOf();heat.width=160;heat.height=Math.max(1,Math.round(160*f.depth_meters/f.width_meters));
   heatCtx.clearRect(0,0,heat.width,heat.height);heatDirty=false;
   const all=sensors();if(!all.length)return;
   const px=heat.width/f.width_meters,py=heat.height/f.depth_meters;
-  for(const room of roomsOf()){
+  const rooms=roomsOf();
+  for(const room of rooms){
     // 部屋ごとに独立。zone 一致または矩形内のセンサーだけを母集団にし、隣室へ漏らさない
-    const samples=all.filter(s=>(room.zone&&s.zone===room.zone)||(s.x>=room.x&&s.x<=room.x+room.width&&s.y>=room.y&&s.y<=room.y+room.depth));
+    const samples=all.filter(s=>roomForSensor(s,rooms)===room);
     if(!samples.length)continue;
     const x0=Math.max(0,Math.floor(room.x*px)),y0=Math.max(0,Math.floor(room.y*py)),x1=Math.min(heat.width,Math.ceil((room.x+room.width)*px)),y1=Math.min(heat.height,Math.ceil((room.y+room.depth)*py));
     const w=x1-x0,h=y1-y0;if(w<=0||h<=0)continue;
@@ -72,7 +77,7 @@ function render(time){
   const step=Math.max(r.grid_size,r.width_meters/200,r.depth_meters/200);
   for(let x=0;x<=r.width_meters;x+=step){let [px]=point(x,0);ctx.moveTo(px,v.y);ctx.lineTo(px,v.y+h);}
   for(let y=0;y<=r.depth_meters;y+=step){let [,py]=point(0,y);ctx.moveTo(v.x,py);ctx.lineTo(v.x+w,py);}ctx.stroke();
-  for(const room of layout.rooms||[]){const [rx,ry]=point(room.x,room.y);ctx.strokeStyle='#4f7390';ctx.lineWidth=1.5;ctx.strokeRect(rx,ry,room.width*v.scale,room.depth*v.scale);text(room.name,rx+8,ry+16,'#7fb0cf',12);}
+  for(const room of layout.rooms||[]){const [rx,ry]=point(room.x,room.y);ctx.strokeStyle=selected===room?'#8affdf':'#4f7390';ctx.lineWidth=selected===room?3:1.5;ctx.strokeRect(rx,ry,room.width*v.scale,room.depth*v.scale);text(room.name,rx+8,ry+16,'#7fb0cf',12);}
   ctx.lineCap='round';ctx.strokeStyle='#506e87';for(const wall of layout.walls||[]){const [ax,ay]=point(wall.x1,wall.y1),[bx,by]=point(wall.x2,wall.y2);ctx.lineWidth=Math.max(4,Math.min(6,(wall.thickness||.1)*v.scale));ctx.beginPath();ctx.moveTo(ax,ay);ctx.lineTo(bx,by);ctx.stroke();}ctx.lineCap='butt';
   for(const f of layout.furniture){const [x,y]=point(f.x,f.y),fw=f.width*v.scale,fh=f.depth*v.scale;ctx.fillStyle=f.type==='window'?'#8dd9ee99':'#283b4be0';ctx.strokeStyle=selected===f?'#8affdf':f.is_human_presence_zone?'#70c9b7':'#7f95a7';ctx.lineWidth=selected===f?2:1;ctx.beginPath();ctx.roundRect(x,y,fw,fh,Math.min(9,fw/3,fh/3));ctx.fill();ctx.stroke();if(f.type==='sofa'){ctx.strokeRect(x+5,y+5,Math.max(1,fw-10),Math.max(1,fh/3));}text(f.name,x+7,y+Math.min(fh-5,fh/2+5));}
   if(snapshot&&$('airflow').checked){
@@ -92,18 +97,22 @@ function clampItem(item){const f=floorOf();item.x=Math.max(0,Math.min(f.width_me
 canvas.addEventListener('pointerdown',e=>{
   if(!viewport)return;const p=locationOf(e),radius=18/viewport.scale;
   const item=[...layout.devices].reverse().find(d=>Math.hypot(d.x-p.x,d.y-p.y)<radius)||[...layout.furniture].reverse().find(f=>p.x>=f.x&&p.x<=f.x+f.width&&p.y>=f.y&&p.y<=f.y+f.depth);
-  if(!item)return;selected=item;dragging={id:e.pointerId,dx:p.x-item.x,dy:p.y-item.y,item};canvas.setPointerCapture(e.pointerId);showSelection();
+  const hit=item||[...(layout.rooms||[])].reverse().find(r=>p.x>=r.x&&p.x<=r.x+r.width&&p.y>=r.y&&p.y<=r.y+r.depth);
+  if(!hit)return;selected=hit;dragging={id:e.pointerId,dx:p.x-hit.x,dy:p.y-hit.y,item:hit};canvas.setPointerCapture(e.pointerId);showSelection();
 });
 canvas.addEventListener('pointermove',e=>{if(!dragging||e.pointerId!==dragging.id)return;const p=locationOf(e),d=dragging.item;d.x=Math.round((p.x-dragging.dx)*10)/10;d.y=Math.round((p.y-dragging.dy)*10)/10;clampItem(d);markDirty();});
 function stopDrag(){if(dragging){dragging=null;showSelection();}}
 canvas.addEventListener('pointerup',stopDrag);canvas.addEventListener('pointercancel',stopDrag);canvas.addEventListener('lostpointercapture',stopDrag);
-function showSelection(){if(!selected)return;$('selection').hidden=false;$('selected-title').textContent=selected.name;$('item-name').value=selected.name;$('item-x').value=selected.x;$('item-y').value=selected.y;const furniture='width'in selected;$('furniture-fields').hidden=!furniture;$('device-fields').hidden=furniture;
-  if(furniture){$('item-width').value=selected.width;$('item-depth').value=selected.depth;$('human-zone').checked=selected.is_human_presence_zone;$('solar-zone').checked=selected.has_solar_radiation;}
-  else{$('item-height').value=selected.height_level;$('item-angle').value=selected.blow_direction_deg??90;$('primary-human').checked=selected.is_primary_human_point;}
+const isRoomItem=item=>!!item&&(layout.rooms||[]).includes(item);
+function showSelection(){if(!selected)return;$('selection').hidden=false;$('selected-title').textContent=selected.name;$('item-name').value=selected.name;$('item-x').value=selected.x;$('item-y').value=selected.y;const isRoom=isRoomItem(selected),furniture='width'in selected;$('furniture-fields').hidden=!furniture;$('furniture-flags').hidden=isRoom;$('room-fields').hidden=!isRoom;$('device-fields').hidden=furniture;
+  if(isRoom){$('item-width').value=selected.width;$('item-depth').value=selected.depth;$('item-zone').value=selected.zone||'';}
+  else if(furniture){$('item-width').value=selected.width;$('item-depth').value=selected.depth;$('human-zone').checked=selected.is_human_presence_zone;$('solar-zone').checked=selected.has_solar_radiation;}
+  else{$('item-height').value=selected.height_level;$('item-angle').value=selected.blow_direction_deg??90;$('primary-human').checked=selected.is_primary_human_point;$('device-zone').value=selected.zone||'';}
 }
-$('apply-item').onclick=()=>{if(!selected)return;const x=Number($('item-x').value),y=Number($('item-y').value),width=Number($('item-width').value),depth=Number($('item-depth').value);if(!Number.isFinite(x)||!Number.isFinite(y)||('width'in selected&&(!(width>0)||!(depth>0))))return notice('有効な座標・サイズを入力してください',true);Object.assign(selected,{name:$('item-name').value,x,y});if('width'in selected)Object.assign(selected,{width,depth,is_human_presence_zone:$('human-zone').checked,has_solar_radiation:$('solar-zone').checked});else{const level=$('item-height').value;Object.assign(selected,{height_level:level,height_meters:{floor:.2,seating:.8,standing:1.5,ceiling:2.3}[level],blow_direction_deg:Number($('item-angle').value),is_primary_human_point:$('primary-human').checked});}clampItem(selected);markDirty();showSelection();};
-$('resize-room').onclick=()=>{const w=Number($('room-width').value),d=Number($('room-depth').value);if(!Number.isFinite(w)||!Number.isFinite(d)||w<1||d<1||w>50||d>50)return notice('部屋サイズは1〜50mで指定してください',true);const f=floorOf();f.width_meters=w;f.depth_meters=d;layout.room.width_meters=w;layout.room.depth_meters=d;if(layout.rooms?.length===1)Object.assign(layout.rooms[0],{x:0,y:0,width:w,depth:d});[...layout.furniture,...layout.devices].forEach(clampItem);resize();markDirty();};
+$('apply-item').onclick=()=>{if(!selected)return;const x=Number($('item-x').value),y=Number($('item-y').value),width=Number($('item-width').value),depth=Number($('item-depth').value);if(!Number.isFinite(x)||!Number.isFinite(y)||('width'in selected&&(!(width>0)||!(depth>0))))return notice('有効な座標・サイズを入力してください',true);Object.assign(selected,{name:$('item-name').value,x,y});if(isRoomItem(selected)){const oldZone=selected.zone||'',zone=$('item-zone').value.trim();Object.assign(selected,{width,depth,zone});if(zone!==oldZone)layout.devices.forEach(d=>{if(selected.x<=d.x&&d.x<selected.x+selected.width&&selected.y<=d.y&&d.y<selected.y+selected.depth)d.zone=zone;});}else if('width'in selected)Object.assign(selected,{width,depth,is_human_presence_zone:$('human-zone').checked,has_solar_radiation:$('solar-zone').checked});else{const level=$('item-height').value;Object.assign(selected,{height_level:level,height_meters:{floor:.2,seating:.8,standing:1.5,ceiling:2.3}[level],blow_direction_deg:Number($('item-angle').value),is_primary_human_point:$('primary-human').checked,zone:$('device-zone').value.trim()});}clampItem(selected);markDirty();showSelection();};
+$('resize-room').onclick=()=>{const w=Number($('room-width').value),d=Number($('room-depth').value);if(!Number.isFinite(w)||!Number.isFinite(d)||w<1||d<1||w>50||d>50)return notice('部屋サイズは1〜50mで指定してください',true);{const rs=layout.rooms||[],ws=layout.walls||[];const mw=Math.max(0,...rs.map(r=>r.x+r.width),...ws.flatMap(k=>[k.x1,k.x2])),md=Math.max(0,...rs.map(r=>r.y+r.depth),...ws.flatMap(k=>[k.y1,k.y2]));if(rs.some(r=>r.x+r.width>w||r.y+r.depth>d)||ws.some(k=>k.x1>w||k.x2>w||k.y1>d||k.y2>d))return notice(`部屋や壁が収まるサイズ（最小 ${Math.ceil(mw*10)/10}m × ${Math.ceil(md*10)/10}m）を指定してください`,true);}const f=floorOf();f.width_meters=w;f.depth_meters=d;layout.room.width_meters=w;layout.room.depth_meters=d;if(layout.rooms?.length===1)Object.assign(layout.rooms[0],{x:0,y:0,width:w,depth:d});[...layout.furniture,...layout.devices].forEach(clampItem);resize();markDirty();};
 $('add-furniture').onclick=()=>{if(!layout)return;const type=$('furniture-type'),item={id:`furniture_${Date.now()}`,type:type.value,name:type.selectedOptions[0].textContent,x:1,y:1,width:1.2,depth:.8,is_human_presence_zone:false,has_solar_radiation:false};layout.furniture.push(item);clampItem(item);selected=item;showSelection();markDirty();};
+$('add-room').onclick=()=>{if(!layout)return;layout.rooms=layout.rooms||[];let n=layout.rooms.length+1;while(layout.rooms.some(r=>r.id===`room_${n}`))n++;const room={id:`room_${n}`,name:`部屋${n}`,x:0,y:0,width:4,depth:4,zone:`room_${n}`};layout.rooms.push(room);clampItem(room);selected=room;showSelection();markDirty();};
 $('save').onclick=()=>busy($('save'),async()=>{const data=await api('/api/layout',layout);layout=data;selected=null;$('selection').hidden=true;dirty=false;$('save').textContent='レイアウト保存';$('room-title').textContent=layout.room.name;heatDirty=true;notice('レイアウトを保存しました');await poll();});
 // 複数台のエアコン: snapshot.aircons を選択肢にし、表示と手動操作の対象を切り替える
 const aircons=()=>snapshot?.aircons?.length?snapshot.aircons:(snapshot?.aircon?[snapshot.aircon]:[]);

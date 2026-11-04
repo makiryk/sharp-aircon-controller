@@ -88,7 +88,7 @@ class FloorMapLayout(BaseModel):
             grid_size=room.grid_size,
         )
         legacy_room = data["room"]
-        name = legacy_room.get("name", "メインルーム") if isinstance(legacy_room, dict) else room.name
+        name = legacy_room.get("name", room.name) if isinstance(legacy_room, dict) else room.name
         migrated["rooms"] = [RoomArea(
             id="room_1", name=name, x=0.0, y=0.0,
             width=room.width_meters, depth=room.depth_meters, zone="",

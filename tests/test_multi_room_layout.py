@@ -67,7 +67,7 @@ def test_legacy_json_migrates_room(empty_rooms):
 
 def test_legacy_missing_values_use_defaults():
     layout = FloorMapLayout.model_validate({"room": {}})
-    assert layout.rooms[0].name == "メインルーム"
+    assert layout.rooms[0].name == RoomDimension().name
     assert layout.floor.width_meters == RoomDimension().width_meters
     assert layout.floor.depth_meters == RoomDimension().depth_meters
     assert layout.floor.grid_size == RoomDimension().grid_size
@@ -140,3 +140,18 @@ def test_empty_layout_canonical_round_trip():
     # Pydantic's round_trip output omits the derived compatibility property.
     assert "room" not in layout.model_dump(round_trip=True)
     assert FloorMapLayout.model_validate_json(layout.model_dump_json(round_trip=True)) == layout
+
+
+def test_layout_multi_room_json_file():
+    import pathlib
+    file_path = pathlib.Path("data/layout.multi_room.json")
+    assert file_path.exists()
+    layout = FloorMapLayout.model_validate_json(file_path.read_text(encoding="utf-8"))
+    assert len(layout.rooms) == 2
+    assert len(layout.walls) == 1
+    assert len(layout.devices) == 5
+    assert layout.rooms[0].zone == "living"
+    assert layout.rooms[1].zone == "bedroom"
+    assert any(d.zone == "living" for d in layout.devices)
+    assert any(d.zone == "bedroom" for d in layout.devices)
+
