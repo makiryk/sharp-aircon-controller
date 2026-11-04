@@ -82,17 +82,24 @@ class InterfaceService:
         return unit
 
     async def save_layout(self, layout: FloorMapLayout):
-        room = layout.room
+        floor = layout.floor
         if any(not math.isfinite(v) or v <= 0 for v in
-               (room.width_meters, room.depth_meters, room.grid_size)):
-            raise ValueError("部屋サイズとグリッド間隔は正の有限値が必要です")
+               (floor.width_meters, floor.depth_meters, floor.grid_size)):
+            raise ValueError("フロアサイズとグリッド間隔は正の有限値が必要です")
+        for room in layout.rooms:
+            if (any(not math.isfinite(v) for v in (room.x, room.y, room.width, room.depth))
+                    or room.width <= 0 or room.depth <= 0
+                    or not (0 <= room.x and 0 <= room.y
+                            and room.x + room.width <= floor.width_meters
+                            and room.y + room.depth <= floor.depth_meters)):
+                raise ValueError("部屋の座標・サイズはフロアの範囲内に指定してください")
         ids = [item.id for item in [*layout.furniture, *layout.devices]]
         if len(set(ids)) != len(ids):
             raise ValueError("配置IDが重複しています")
         for item in [*layout.furniture, *layout.devices]:
             if not (math.isfinite(item.x) and math.isfinite(item.y)
-                    and 0 <= item.x <= room.width_meters and 0 <= item.y <= room.depth_meters):
-                raise ValueError("配置座標は部屋の範囲内に指定してください")
+                    and 0 <= item.x <= floor.width_meters and 0 <= item.y <= floor.depth_meters):
+                raise ValueError("配置座標はフロアの範囲内に指定してください")
         for item in layout.furniture:
             if any(not math.isfinite(v) or v <= 0 for v in (item.width, item.depth)):
                 raise ValueError("家具サイズは正の有限値が必要です")

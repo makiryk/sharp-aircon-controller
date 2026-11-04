@@ -1,15 +1,82 @@
 """Multi-room layout serialization and legacy single-room compatibility."""
 import copy
 import json
+import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from pydantic import ValidationError
+from src.config import settings
+from src.core.interface_service import InterfaceService
 
 from src.domain.layout import (
     DeviceItem, FloorDimension, FloorMapLayout, FurnitureItem,
     RoomArea, RoomDimension, WallItem,
 )
+
+
+@pytest.fixture
+def layout_service(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
+    controller = SimpleNamespace(
+        _lock=asyncio.Lock(), aggregator=SimpleNamespace(layout=None), last_snapshot=object(),
+    )
+    return InterfaceService(controller)
+
+
+def multi_room_layout():
+    return FloorMapLayout(
+        floor=FloorDimension(width_meters=12, depth_meters=7, grid_size=0.5),
+        rooms=[RoomArea(id="living", name="リビング", x=0, y=0, width=7.5, depth=7),
+               RoomArea(id="bedroom", name="寝室", x=7.5, y=0, width=4.5, depth=7)],
+        devices=[DeviceItem(id="ac", type="sharp_aircon", name="エアコン", x=11, y=6)],
+        furniture=[FurnitureItem(id="bed", type="bed", name="ベッド", x=9, y=5,
+                                 width=2, depth=1)],
+    )
+
+
+async def test_save_multi_room_layout_uses_floor_bounds(layout_service):
+    layout = multi_room_layout()
+    layout_service._status_cache = (0, object())
+    assert await layout_service.save_layout(layout) is layout
+    saved = FloorMapLayout.model_validate_json(settings.layout_file_path.read_text(encoding="utf-8"))
+    assert saved == layout
+    assert layout_service.controller.aggregator.layout is layout
+    assert layout_service.controller.last_snapshot is None
+    assert layout_service._status_cache is None
+
+
+@pytest.mark.parametrize("field", ["width_meters", "depth_meters", "grid_size"])
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+async def test_save_rejects_invalid_floor(layout_service, field, value):
+    layout = multi_room_layout()
+    setattr(layout.floor, field, value)
+    with pytest.raises(ValueError, match="フロアサイズ"):
+        await layout_service.save_layout(layout)
+    assert not settings.layout_file_path.exists()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("x", -1), ("y", -1), ("width", 5), ("depth", 8),
+    ("width", 0), ("depth", -1), ("x", float("nan")), ("width", float("inf")),
+])
+async def test_save_rejects_invalid_room(layout_service, field, value):
+    layout = multi_room_layout()
+    setattr(layout.rooms[1], field, value)
+    with pytest.raises(ValueError, match="部屋の座標・サイズ"):
+        await layout_service.save_layout(layout)
+    assert not settings.layout_file_path.exists()
+
+
+@pytest.mark.parametrize("collection", ["devices", "furniture"])
+@pytest.mark.parametrize("field,value", [("x", 12.1), ("y", 7.1), ("x", -0.1)])
+async def test_save_rejects_items_outside_floor(layout_service, collection, field, value):
+    layout = multi_room_layout()
+    setattr(getattr(layout, collection)[0], field, value)
+    with pytest.raises(ValueError, match="配置座標はフロア"):
+        await layout_service.save_layout(layout)
+    assert not settings.layout_file_path.exists()
 
 
 def test_new_layout_round_trip():
