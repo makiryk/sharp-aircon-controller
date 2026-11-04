@@ -79,14 +79,14 @@ function render(time){
   for(let y=0;y<=r.depth_meters;y+=step){let [,py]=point(0,y);ctx.moveTo(v.x,py);ctx.lineTo(v.x+w,py);}ctx.stroke();
   for(const room of layout.rooms||[]){const [rx,ry]=point(room.x,room.y);ctx.strokeStyle=selected===room?'#8affdf':'#4f7390';ctx.lineWidth=selected===room?3:1.5;ctx.strokeRect(rx,ry,room.width*v.scale,room.depth*v.scale);text(room.name,rx+8,ry+16,'#7fb0cf',12);if(selected===room){ctx.fillStyle='#8affdf';for(const [hx,hy] of Object.values(roomCorners(room))){const [px,py]=point(hx,hy);ctx.fillRect(px-4,py-4,8,8);}}}
   ctx.lineCap='round';ctx.strokeStyle='#506e87';for(const wall of layout.walls||[]){const [ax,ay]=point(wall.x1,wall.y1),[bx,by]=point(wall.x2,wall.y2);ctx.lineWidth=Math.max(4,Math.min(6,(wall.thickness||.1)*v.scale));ctx.beginPath();ctx.moveTo(ax,ay);ctx.lineTo(bx,by);ctx.stroke();}ctx.lineCap='butt';
-  for(const f of layout.furniture){const [x,y]=point(f.x,f.y),fw=f.width*v.scale,fh=f.depth*v.scale;ctx.fillStyle=f.type==='window'?'#8dd9ee99':'#283b4be0';ctx.strokeStyle=selected===f?'#8affdf':f.is_human_presence_zone?'#70c9b7':'#7f95a7';ctx.lineWidth=selected===f?2:1;ctx.beginPath();ctx.roundRect(x,y,fw,fh,Math.min(9,fw/3,fh/3));ctx.fill();ctx.stroke();if(f.type==='sofa'){ctx.strokeRect(x+5,y+5,Math.max(1,fw-10),Math.max(1,fh/3));}text(f.name,x+7,y+Math.min(fh-5,fh/2+5));}
+  for(const f of layout.furniture){const [x,y]=point(f.x,f.y),fw=f.width*v.scale,fh=f.depth*v.scale;ctx.fillStyle=f.type==='window'?'#8dd9ee99':'#283b4be0';ctx.strokeStyle=selected===f?'#ffd700':f.is_human_presence_zone?'#70c9b7':'#7f95a7';ctx.lineWidth=selected===f?3:1;ctx.beginPath();ctx.roundRect(x,y,fw,fh,Math.min(9,fw/3,fh/3));ctx.fill();ctx.stroke();if(selected===f){ctx.strokeStyle='#17232f';ctx.lineWidth=1;ctx.beginPath();ctx.roundRect(x-3,y-3,fw+6,fh+6,Math.min(11,fw/3+3,fh/3+3));ctx.stroke();}if(f.type==='sofa'){ctx.strokeRect(x+5,y+5,Math.max(1,fw-10),Math.max(1,fh/3));}text(f.name,x+7,y+Math.min(fh-5,fh/2+5));}
   if(snapshot&&$('airflow').checked){
     const offsets={horizontal:0,upper:-18,lower:28,auto:Math.sin(time/1800)*20};
     for(const d of layout.devices.filter(d=>d.type==='sharp_aircon')){const unit=unitFor(d.id);if(!unit?.is_on)continue;const base=(d.blow_direction_deg??90)+(offsets[unit.air_direction??'auto']??0),speed={silent:.35,low:.5,med:.8,high:1.2,auto:.7}[unit.air_volume]??.7;
       for(let i=0;i<36;i++){const progress=((time/2600*speed+i/36)%1),angle=(base+(i%5-2)*9)*Math.PI/180,distance=progress*2.6;const [x,y]=point(d.x+Math.sin(angle)*distance,d.y-Math.cos(angle)*distance);ctx.strokeStyle=`rgba(152,242,236,${(1-progress)*.7})`;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-Math.sin(angle)*10,y+Math.cos(angle)*10);ctx.stroke();}
     }
   }
-  for(const d of layout.devices){const [x,y]=point(d.x,d.y);ctx.fillStyle=d.type==='sharp_aircon'?'#8ee5dc':d.type==='sharp_air_purifier'?'#d4dce7':'#ffda8c';ctx.strokeStyle=selected===d?'#ffffff':'#17232f';ctx.lineWidth=3;ctx.beginPath();ctx.roundRect(x-12,y-12,24,24,6);ctx.fill();ctx.stroke();text(d.type==='sharp_aircon'?'AC':d.type==='sharp_air_purifier'?'AP':'S',x-8,y+4,'#13242e',10);}
+  for(const d of layout.devices){const [x,y]=point(d.x,d.y);ctx.fillStyle=d.type==='sharp_aircon'?'#8ee5dc':d.type==='sharp_air_purifier'?'#d4dce7':'#ffda8c';ctx.strokeStyle=selected===d?'#ffd700':'#17232f';ctx.lineWidth=3;ctx.beginPath();ctx.roundRect(x-12,y-12,24,24,6);ctx.fill();ctx.stroke();if(selected===d){ctx.strokeStyle='#ffd700';ctx.lineWidth=2;ctx.beginPath();ctx.roundRect(x-17,y-17,34,34,10);ctx.stroke();ctx.strokeStyle='#17232f';ctx.lineWidth=1;ctx.beginPath();ctx.roundRect(x-19,y-19,38,38,12);ctx.stroke();}text(d.type==='sharp_aircon'?'AC':d.type==='sharp_air_purifier'?'AP':'S',x-8,y+4,'#13242e',10);}
   // Badges remain inside the room, including for devices at the wall.
   for(const s of sensors()){const [x,y]=point(s.x,s.y),bx=Math.min(Math.max(x+17,v.x+3),v.x+w-106),by=Math.min(Math.max(y-27,v.y+3),v.y+h-28);ctx.fillStyle='#101c2aee';ctx.beginPath();ctx.roundRect(bx,by,103,25,6);ctx.fill();text(`${fmt(s.temperature)}℃ / ${Math.round(s.humidity)}%`,bx+6,by+17);}
   ctx.restore();ctx.strokeStyle='#7a95a6';ctx.lineWidth=2;ctx.strokeRect(v.x,v.y,w,h);text('0 m',v.x,v.y-12,'#91a6b9');text(`${r.width_meters} m`,v.x+w-30,v.y-12,'#91a6b9');text(`${r.depth_meters} m`,v.x+4,v.y+h+20,'#91a6b9');
@@ -94,7 +94,7 @@ function render(time){
 function locationOf(event){const rect=canvas.getBoundingClientRect();return {x:(event.clientX-rect.left-viewport.x)/viewport.scale,y:(event.clientY-rect.top-viewport.y)/viewport.scale};}
 function markDirty(){dirty=true;heatDirty=true;$('save').textContent='レイアウト保存 • 未保存';}
 function clampItem(item){const f=floorOf();item.x=Math.max(0,Math.min(f.width_meters-(item.width?Math.min(item.width,f.width_meters):0),item.x));item.y=Math.max(0,Math.min(f.depth_meters-(item.depth?Math.min(item.depth,f.depth_meters):0),item.y));}
-const HANDLE_PX=10,MIN_ROOM=1;
+const HANDLE_PX=20,MIN_ROOM=1;
 function roomCorners(r){return {nw:[r.x,r.y],ne:[r.x+r.width,r.y],sw:[r.x,r.y+r.depth],se:[r.x+r.width,r.y+r.depth]};}
 function handleAt(p){if(!isRoomItem(selected))return null;const rad=HANDLE_PX/viewport.scale;for(const [k,[cx,cy]] of Object.entries(roomCorners(selected)))if(Math.abs(p.x-cx)<=rad&&Math.abs(p.y-cy)<=rad)return k;return null;}
 const inRoom=(r,x,y,w=0,d=0)=>x>=r.x-1e-9&&y>=r.y-1e-9&&x+w<=r.x+r.width+1e-9&&y+d<=r.y+r.depth+1e-9;
@@ -104,7 +104,7 @@ canvas.addEventListener('pointerdown',e=>{
   if(corner){const r=selected;dragging={id:e.pointerId,item:r,mode:'resize',corner,right:r.x+r.width,bottom:r.y+r.depth};canvas.setPointerCapture(e.pointerId);return;}
   const item=[...layout.devices].reverse().find(d=>Math.hypot(d.x-p.x,d.y-p.y)<radius)||[...layout.furniture].reverse().find(f=>p.x>=f.x&&p.x<=f.x+f.width&&p.y>=f.y&&p.y<=f.y+f.depth);
   const hit=item||[...(layout.rooms||[])].reverse().find(r=>p.x>=r.x&&p.x<=r.x+r.width&&p.y>=r.y&&p.y<=r.y+r.depth);
-  if(!hit)return;selected=hit;dragging={id:e.pointerId,dx:p.x-hit.x,dy:p.y-hit.y,item:hit,mode:'move'};
+  if(!hit){selected=null;$('selection').hidden=true;return;}selected=hit;if(hit.type==='sharp_aircon')syncAirconSelect(hit);dragging={id:e.pointerId,dx:p.x-hit.x,dy:p.y-hit.y,item:hit,mode:'move'};
   if(isRoomItem(hit)){dragging.sx=hit.x;dragging.sy=hit.y;dragging.children=[...layout.devices.filter(d=>inRoom(hit,d.x,d.y)),...layout.furniture.filter(f=>inRoom(hit,f.x,f.y,f.width,f.depth))].map(c=>({c,x:c.x,y:c.y}));}
   canvas.setPointerCapture(e.pointerId);showSelection();
 });
@@ -140,6 +140,15 @@ $('delete-room').onclick=()=>{
 $('resize-room').onclick=()=>{const w=Number($('room-width').value),d=Number($('room-depth').value);if(!Number.isFinite(w)||!Number.isFinite(d)||w<1||d<1||w>50||d>50)return notice('部屋サイズは1〜50mで指定してください',true);{const rs=layout.rooms||[],ws=layout.walls||[];const mw=Math.max(0,...rs.map(r=>r.x+r.width),...ws.flatMap(k=>[k.x1,k.x2])),md=Math.max(0,...rs.map(r=>r.y+r.depth),...ws.flatMap(k=>[k.y1,k.y2]));if(rs.some(r=>r.x+r.width>w||r.y+r.depth>d)||ws.some(k=>k.x1>w||k.x2>w||k.y1>d||k.y2>d))return notice(`部屋や壁が収まるサイズ（最小 ${Math.ceil(mw*10)/10}m × ${Math.ceil(md*10)/10}m）を指定してください`,true);}const f=floorOf();f.width_meters=w;f.depth_meters=d;layout.room.width_meters=w;layout.room.depth_meters=d;if(layout.rooms?.length===1)Object.assign(layout.rooms[0],{x:0,y:0,width:w,depth:d});[...layout.furniture,...layout.devices].forEach(clampItem);resize();markDirty();};
 $('add-furniture').onclick=()=>{if(!layout)return;const type=$('furniture-type'),item={id:`furniture_${Date.now()}`,type:type.value,name:type.selectedOptions[0].textContent,x:1,y:1,width:1.2,depth:.8,is_human_presence_zone:false,has_solar_radiation:false};layout.furniture.push(item);clampItem(item);selected=item;showSelection();markDirty();};
 $('add-room').onclick=()=>{if(!layout)return;layout.rooms=layout.rooms||[];let n=layout.rooms.length+1;while(layout.rooms.some(r=>r.id===`room_${n}`))n++;const room={id:`room_${n}`,name:`部屋${n}`,x:0,y:0,width:4,depth:4,zone:`room_${n}`};layout.rooms.push(room);clampItem(room);selected=room;showSelection();markDirty();};
+$('delete-furniture').onclick=()=>{const i=layout.furniture.indexOf(selected);if(i<0)return;layout.furniture.splice(i,1);selected=null;$('selection').hidden=true;markDirty();notice('家具を削除しました');};
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){selected=null;$('selection').hidden=true;return;}
+  if((e.key==='Delete'||e.key==='Backspace')&&selected&&!['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)){
+    if(layout.furniture.includes(selected)){e.preventDefault();$('delete-furniture').click();}
+    else if(isRoomItem(selected)){e.preventDefault();$('delete-room').click();}
+  }
+});
+$('selection').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT'&&e.target.type!=='checkbox'){e.preventDefault();$('apply-item').click();}});
 $('save').onclick=()=>busy($('save'),async()=>{const data=await api('/api/layout',layout);layout=data;selected=null;$('selection').hidden=true;dirty=false;$('save').textContent='レイアウト保存';$('room-title').textContent=layout.room.name;heatDirty=true;notice('レイアウトを保存しました');await poll();});
 // 複数台のエアコン: snapshot.aircons を選択肢にし、表示と手動操作の対象を切り替える
 const aircons=()=>snapshot?.aircons?.length?snapshot.aircons:(snapshot?.aircon?[snapshot.aircon]:[]);
@@ -147,11 +156,14 @@ const aircons=()=>snapshot?.aircons?.length?snapshot.aircons:(snapshot?.aircon?[
 const configuredAircons=()=>(layout?.devices||[]).filter(d=>d.type==='sharp_aircon').length;
 // 状態は ID の一致だけで引く（欠測の機器に別の機器の状態を当てない）。ID の無い旧形式の単一台だけ例外
 const unitFor=id=>aircons().find(a=>a.device_id===id)||(configuredAircons()<=1&&aircons().length===1&&!aircons()[0].device_id?aircons()[0]:null);
-function airconPicker(){let sel=$('aircon-select');if(!sel){sel=document.createElement('select');sel.id='aircon-select';sel.setAttribute('aria-label','対象のエアコン');sel.onchange=()=>lastStatus&&updateStatus(lastStatus);$('aircon-state').before(sel);}
+function airconPicker(){let sel=$('aircon-select');if(!sel){sel=document.createElement('select');sel.id='aircon-select';sel.setAttribute('aria-label','対象のエアコン');sel.onchange=()=>{const d=(layout?.devices||[]).find(d=>d.type==='sharp_aircon'&&(d.device_id||d.id)===sel.value);if(d){selected=d;showSelection();}lastStatus&&updateStatus(lastStatus);};$('aircon-state').before(sel);}
   const units=aircons(),keep=sel.value,ids=units.map(a=>a.device_id??'').join('|');if(sel.dataset.ids!==ids){sel.replaceChildren(...units.map(a=>{const o=document.createElement('option');o.value=a.device_id??'';o.textContent=a.name||a.device_id||a.ip_address||'エアコン';return o;}));sel.dataset.ids=ids;if(units.some(a=>(a.device_id??'')===keep))sel.value=keep;}
   sel.hidden=configuredAircons()<2;return units.find(a=>(a.device_id??'')===sel.value)||units[0];}
-let lastStatus=null;
-function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=true;const s=snapshot,a=airconPicker();$('human-temp').textContent=fmt(s.human_zone_temp);$('human-humidity').textContent=`/ ${fmt(s.human_zone_humidity)}%`;$('stratification').textContent=`${fmt(s.vertical_temp_diff)}℃`;$('di').textContent=fmt(s.human_zone_di);$('power').textContent=a.is_on?'ON':'OFF';
+let lastStatus=null,lastSynced='';
+function syncAirconSelect(d){const sel=$('aircon-select');if(!sel)return;const id=d.device_id||d.id;if([...sel.options].some(o=>o.value===id)&&sel.value!==id){sel.value=id;lastStatus&&updateStatus(lastStatus);}}
+// 手動操作フォームを対象エアコンの現在値に合わせる（変化があったときだけ。入力途中の値を3秒ごとに潰さない）
+function syncControlForm(unit,id){if(!unit)return;const vals={power:unit.is_on?'on':'off',mode:unit.operation_mode,target_temperature:unit.target_temperature||26,air_volume:unit.air_volume||'auto',air_direction:unit.air_direction||'auto'};const key=id+'|'+JSON.stringify(vals);if(key===lastSynced)return;lastSynced=key;const form=$('control-form');for(const [name,v]of Object.entries(vals)){const el=form.elements[name];if(!el||v==null)continue;if(el.tagName==='SELECT'&&![...el.options].some(o=>o.value===String(v)))continue;el.value=v;}}
+function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=true;const s=snapshot,a=airconPicker();syncControlForm(a,$('aircon-select')?.value||'');$('human-temp').textContent=fmt(s.human_zone_temp);$('human-humidity').textContent=`/ ${fmt(s.human_zone_humidity)}%`;$('stratification').textContent=`${fmt(s.vertical_temp_diff)}℃`;$('di').textContent=fmt(s.human_zone_di);$('power').textContent=a.is_on?'ON':'OFF';
   const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['モード',modes[a.operation_mode]||a.operation_mode],['設定温度',`${fmt(a.target_temperature)}℃`],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
   // 複数台では選択中の機器の判断だけを出す（他の機器の判断を取り違えない）。単一台は従来どおり。
   const multi=configuredAircons()>1,dec=multi?data.decisions?.[a?.device_id]:(data.decision||(a&&data.decisions?.[a.device_id]));
