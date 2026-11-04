@@ -20,7 +20,7 @@ def test_interval_and_force(aware):
     assert "チャタリング防止インターバル待機中" in result.reasoning
     assert original.should_change
     assert guard.filter_decision(original, snapshot().aircon, now, force=True).should_change
-    assert guard.filter_decision(original, snapshot().aircon, now - timedelta(seconds=901)).should_change
+    assert guard.filter_decision(original, snapshot().aircon, now - timedelta(seconds=1801)).should_change
 
 
 @pytest.mark.parametrize("mode,current,target,expected", [

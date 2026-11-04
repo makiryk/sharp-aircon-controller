@@ -1,14 +1,17 @@
 """Validate and bound every command, including forced commands."""
 import math
 from datetime import datetime
+from src.config import settings
 from src.core.ai_engine import validate_commands
 from src.domain.aircon import AIControlDecision
 from src.domain.climate import AirconState
 
 
 class SafetyGuard:
-    def __init__(self, min_change_interval_seconds=900, cool_temp_range=(24.0, 28.5),
+    def __init__(self, min_change_interval_seconds=None, cool_temp_range=(24.0, 28.5),
                  heat_temp_range=(19.0, 24.0), deadband_temp=0.3):
+        if min_change_interval_seconds is None:
+            min_change_interval_seconds = settings.min_change_interval_seconds
         if min_change_interval_seconds < 0 or deadband_temp < 0:
             raise ValueError("Invalid safety settings")
         for bounds in (cool_temp_range, heat_temp_range):

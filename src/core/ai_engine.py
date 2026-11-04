@@ -3,6 +3,7 @@ import json
 import logging
 import math
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import Optional
 import httpx
@@ -16,11 +17,35 @@ SYSTEM_PROMPT = """あなたはスマート空調制御の空調工学専門AI�
 天井温度トラップを回避します。吸込温度が高くても居住域が24〜26℃、DI<72なら冷房設定を絶対に下げず、水平/上向きの微風や空気清浄機で循環させます。
 湿度管理を最優先とし、25℃前後で湿度60%超なら過冷却せず弱冷房除湿を選びます。
 is_human_pointの場所へ冷房の強風を直撃させず、風向をそらすか微風を選びます。
-変更は原則±0.5〜1.0℃とし、安定時は現状維持します。
+変更は原則±0.5〜1.0℃とし、安定時は頻繁な変更を避け、現状維持（should_change: false）を基本とします。
+入力の current_time_jst（日本標準時）、time_phase、time_guideline を考慮します。
+就寝時間帯（23:00〜06:00、sleep）は深部体温の下降と良質な睡眠を促すため、蒸し暑い熱帯夜の寝苦しさを防ぐよう適切な冷房・除湿を維持します。過冷却を避け、風量は静音（silent）または微風（low）、対応機種の風向は体に直接当たらない水平（horizontal）を選びます。
 暖房時は冷房と区別し、足元に温風を届けます。
 制御対象は snapshot.aircon の1台だけです。aircons は家全体の参考情報で、ほかの機器への指示は出しません。
 aircon.target_temperature が null（自動運転など）のときは、冷房・暖房へ切り替える場合を除き温度を変えません。air_direction が null の機種には風向を指示しません。
 指定JSONスキーマに従い、reasoningに指標に基づく判断理由、user_message_jaに簡潔な日本語説明を含めます。"""
+
+JST = timezone(timedelta(hours=9), name="JST")
+TIME_GUIDELINES = {
+    "sleep": "就寝時間帯。過冷却を避けて冷房・除湿を維持し、静音または微風と水平風向で安眠を支えます。",
+    "morning": "起床・早朝。起床時の温湿度を考慮し、急激な温度変化を避けます。",
+    "daytime": "日中。居住域の温湿度に基づき快適性と省エネを両立します。",
+    "evening": "夕方・夜間。就寝前の快適性を保ち、安定時は現状維持します。",
+}
+
+
+def current_time_jst():
+    return datetime.now(JST)
+
+
+def time_context():
+    now = current_time_jst()
+    hour = now.hour
+    phase = ("sleep" if hour >= 23 or hour < 6 else "morning" if hour < 9
+             else "daytime" if hour < 18 else "evening")
+    return {"current_time_jst": now.strftime("%Y-%m-%d %H:%M:%S JST"),
+            "time_phase": phase, "time_guideline": TIME_GUIDELINES[phase]}
+
 
 ALLOWED = {
     "power": {"on", "off", "keep"},
@@ -65,7 +90,7 @@ class GeminiDecisionEngine:
             "required": ["should_change", "commands", "reasoning", "user_message_ja"]}
         payload = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                    "contents": [{"parts": [{"text": json.dumps({"snapshot": asdict(snapshot),
-                     "user_preference": user_preference or {}}, default=str, ensure_ascii=False)}]}],
+                     "user_preference": user_preference or {}, **time_context()}, default=str, ensure_ascii=False)}]}],
                    "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
@@ -78,6 +103,7 @@ class GeminiDecisionEngine:
         return decision
 
     def _fallback(self, snapshot):
+        context = time_context()
         human = [s for s in snapshot.sensors if s.is_human_point]
         t = mean(s.temperature for s in human) if human else snapshot.human_zone_temp
         h = mean(s.humidity for s in human) if human else snapshot.human_zone_humidity
@@ -115,6 +141,12 @@ class GeminiDecisionEngine:
                 reasons.append("成層化を検知し気流で攪拌します")
             if heating and snapshot.vertical_temp_diff < -2:
                 command.air_direction = "lower"
+            mode = command.mode or snapshot.aircon.operation_mode
+            if context["time_phase"] == "sleep" and mode in ("cool", "dry"):
+                command.air_volume = (snapshot.aircon.air_volume
+                    if snapshot.aircon.air_volume in ("silent", "low") else "silent")
+                command.air_direction = "horizontal"
+                reasons.append("就寝時間帯のため冷房・除湿を保ち、静かな風量と水平風向で安眠に配慮します")
             if snapshot.aircon.air_direction is None:
                 command.air_direction = None  # unit without A4 support
             # Already satisfied recommendations must not cause repeated writes.

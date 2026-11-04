@@ -19,7 +19,8 @@ class Settings(BaseModel):
     
     web_host: str = os.getenv("WEB_HOST", "0.0.0.0")
     web_port: int = int(os.getenv("WEB_PORT", "8000"))
-    auto_tune_interval_minutes: int = int(os.getenv("AUTO_TUNE_INTERVAL_MINUTES", "10"))
+    min_change_interval_seconds: int = int(os.getenv("MIN_CHANGE_INTERVAL_SECONDS", "1800"))
+    auto_tune_interval_minutes: int = int(os.getenv("AUTO_TUNE_INTERVAL_MINUTES", "20"))
     
     layout_file_path: Path = PROJECT_ROOT / "data" / "layout.json"
     layout_example_path: Path = PROJECT_ROOT / "data" / "layout.example.json"

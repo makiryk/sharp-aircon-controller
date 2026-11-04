@@ -91,6 +91,31 @@ def test_invalid_control_never_writes(web, command):
     controller.echonet_client.set_aircon_state.assert_not_called()
 
 
+@pytest.mark.parametrize("other", [{"power": "on", "mode": "cool",
+    "target_temperature": 26, "air_volume": "low"}, {}])
+def test_unsupported_direction_skipped(web, other):
+    client, controller = web
+    from tests.test_ai_engine import snapshot
+    s = snapshot()
+    s.aircon.air_direction = None
+    controller.aggregator.collect_snapshot = AsyncMock(return_value=s)
+    response = client.post("/api/aircon/control", json={"air_direction": "horizontal", **other})
+    assert response.status_code == 200
+    assert response.json()["commands_applied"]["air_direction"] is None
+    if other:
+        controller.echonet_client.set_aircon_state.assert_called_once_with(
+            "127.0.0.1", power="on", mode="cool", temp=26, volume="low", direction=None)
+        assert controller.last_change_time is not None
+    else:
+        controller.echonet_client.set_aircon_state.assert_not_called()
+        assert controller.last_change_time is None
+
+
+def test_configured_change_interval(web, monkeypatch):
+    monkeypatch.setattr(settings, "min_change_interval_seconds", 2400)
+    assert build_interface_controller(mock_mode=True).safety_guard.min_change_interval_seconds == 2400
+
+
 def test_device_failure_and_sensor_failure(web):
     client, controller = web
     controller.echonet_client.set_aircon_state.return_value = False

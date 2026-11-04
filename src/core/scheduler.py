@@ -29,7 +29,9 @@ class AutoAirconController:
     def __init__(self, aggregator: ClimateAggregator, ai_engine: GeminiDecisionEngine,
                  safety_guard: SafetyGuard, echonet_client: EchonetClient):
         self.aggregator, self.ai_engine = aggregator, ai_engine
-        self.safety_guard, self.echonet_client = safety_guard, echonet_client
+        self.safety_guard = safety_guard if safety_guard is not None else SafetyGuard(
+            min_change_interval_seconds=settings.min_change_interval_seconds)
+        self.echonet_client = echonet_client
         self.last_change_times: Dict[str, datetime] = {}
         self.last_snapshot = None
         self.last_decision = None
@@ -145,7 +147,9 @@ class AutoAirconController:
         self.last_decisions[key] = decision
         return decision
 
-    async def start_loop(self, interval_minutes=10, stop_event: Optional[asyncio.Event] = None):
+    async def start_loop(self, interval_minutes=None, stop_event: Optional[asyncio.Event] = None):
+        if interval_minutes is None:
+            interval_minutes = settings.auto_tune_interval_minutes
         if not math.isfinite(interval_minutes) or interval_minutes <= 0:
             raise ValueError("Interval must be positive")
         stop_event = stop_event if stop_event is not None else asyncio.Event()

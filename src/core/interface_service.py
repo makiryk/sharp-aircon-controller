@@ -1,6 +1,7 @@
 """Shared application operations for the HTTP and MCP interfaces."""
 import asyncio
 import math
+import logging
 import time
 from pathlib import Path
 from typing import Optional
@@ -10,6 +11,9 @@ from src.core.ai_engine import validate_commands
 from src.core.scheduler import aircon_key, purifier_key
 from src.domain.aircon import AirconControlCommand
 from src.domain.layout import FloorMapLayout
+
+
+logger = logging.getLogger(__name__)
 
 
 def layout_path() -> Path:
@@ -148,12 +152,15 @@ class InterfaceService:
             if any(v is not None for v in values.values()):
                 aircon = self._select_aircon(snapshot, device_id)
                 if command.air_direction and aircon.air_direction is None:
-                    raise ValueError("このエアコンは風向の設定に対応していません")
-                ok = await asyncio.to_thread(self.controller.echonet_client.set_aircon_state,
-                    aircon.ip_address or settings.sharp_aircon_ip, **values)
-                if not ok:
-                    raise RuntimeError("エアコンが設定を拒否しました")
-                self.controller.record_change(aircon_key(aircon))
+                    logger.info("エアコン %s は風向非対応のためスキップします", aircon.device_id)
+                    command.air_direction = None
+                    values["direction"] = None
+                if any(v is not None for v in values.values()):
+                    ok = await asyncio.to_thread(self.controller.echonet_client.set_aircon_state,
+                        aircon.ip_address or settings.sharp_aircon_ip, **values)
+                    if not ok:
+                        raise RuntimeError("エアコンが設定を拒否しました")
+                    self.controller.record_change(aircon_key(aircon))
             if command.air_purifier_airflow:
                 ok = await asyncio.to_thread(self.controller.echonet_client.set_air_purifier_state,
                     snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip,
