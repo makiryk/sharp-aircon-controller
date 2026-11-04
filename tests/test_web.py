@@ -149,3 +149,15 @@ def test_create_mock_without_injected_controller(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
     with TestClient(create_app(mock_mode=True)) as client:
         assert client.get("/api/status").status_code == 200
+
+
+def test_status_with_offline_aircon_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
+    controller = build_interface_controller(mock_mode=True)
+    controller.echonet_client.get_aircon_state = Mock(side_effect=TimeoutError("UDP timeout"))
+    with TestClient(create_app(controller)) as client:
+        res = client.get("/api/status")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["snapshot"]["aircon"]["stale"] is True
+        assert data["snapshot"]["aircon"]["is_on"] is False

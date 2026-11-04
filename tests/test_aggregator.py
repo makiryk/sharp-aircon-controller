@@ -47,8 +47,19 @@ async def test_stale_input_excluded(aggregator):
 
 
 async def test_no_aircon_state(aggregator):
+    # エアコンがオフラインでもフォールバックとして stale=True の AirconState が生成され、スナップショットが取得できること
     aggregator.echonet_client.get_aircon_state = Mock(side_effect=TimeoutError())
-    with pytest.raises(RuntimeError, match="aircon"):
+    snapshot = await aggregator.collect_snapshot()
+    assert snapshot.aircon is not None
+    assert snapshot.aircon.stale is True
+    assert snapshot.aircon.is_on is False
+    assert len(snapshot.sensors) == 2  # SwitchBot 2台のセンサーは正常に取得できること
+
+
+async def test_no_aircon_configured(aggregator):
+    # レイアウトにエアコンが1台も定義されていない場合は RuntimeError
+    aggregator.layout.devices = [d for d in aggregator.layout.devices if d.type != "sharp_aircon"]
+    with pytest.raises(RuntimeError, match="No aircon configured in layout"):
         await aggregator.collect_snapshot()
 
 

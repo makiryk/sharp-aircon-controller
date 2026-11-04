@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import List
 from src.config import settings
-from src.domain.climate import ClimateSpatialSnapshot, SensorMetric, calculate_discomfort_index
+from src.domain.climate import AirconState, ClimateSpatialSnapshot, SensorMetric, calculate_discomfort_index
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +70,34 @@ class ClimateAggregator:
 
     async def _readings(self):
         readings = [r for r in await asyncio.gather(*(self._collect(d) for d in self.layout.devices)) if r]
-        aircons = [replace(r[1], device_id=r[0].id, name=r[0].name) for r in readings if r[0].type == "sharp_aircon"]
-        if not aircons:
-            raise RuntimeError("No fresh aircon state available")
+        aircon_readings = {r[0].id: replace(r[1], device_id=r[0].id, name=r[0].name)
+                           for r in readings if r[0].type == "sharp_aircon"}
+
+        configured_aircons = [d for d in self.layout.devices if d.type == "sharp_aircon"]
+        if not configured_aircons:
+            raise RuntimeError("No aircon configured in layout")
+
+        sensor_temps = [r[2] for r in readings if r[2] is not None]
+        fallback_temp = mean(sensor_temps) if sensor_temps else 25.0
+
+        aircons = []
+        for d in configured_aircons:
+            if d.id in aircon_readings:
+                aircons.append(aircon_readings[d.id])
+            else:
+                logger.warning("Aircon %s unavailable; fallback to offline stale state", d.id)
+                aircons.append(AirconState(
+                    is_on=False,
+                    operation_mode="auto",
+                    target_temperature=None,
+                    air_volume="auto",
+                    air_direction=None,
+                    internal_temperature=fallback_temp,
+                    ip_address=d.ip_address,
+                    device_id=d.id,
+                    name=d.name,
+                    stale=True,
+                ))
         return readings, aircons
 
     async def collect_snapshot(self) -> ClimateSpatialSnapshot:
@@ -90,13 +115,20 @@ class ClimateAggregator:
                 result.append(self._build(readings, aircon, aircons, zone=zones.get(aircon.device_id)))
             except RuntimeError as exc:
                 logger.warning("Aircon %s skipped: %s", aircon.device_id, exc)
+        if not result and aircons:
+            try:
+                result.append(self._build(readings, aircons[0], aircons, zone=None))
+            except RuntimeError:
+                pass
         if not result:
             raise RuntimeError("No aircon has fresh sensor data in its zone")
         return result
 
     def _build(self, readings, aircon, aircons, zone) -> ClimateSpatialSnapshot:
         if zone is not None:
-            readings = [r for r in readings if r[0].zone == zone]
+            zone_readings = [r for r in readings if r[0].zone == zone]
+            if zone_readings:
+                readings = zone_readings
         purifiers = [r[1] for r in readings if r[0].type == "sharp_air_purifier"]
         humidity_sources = [r[3] for r in readings if r[3] is not None]
         if not humidity_sources:
