@@ -49,6 +49,9 @@ class InterfaceService:
         self.controller = controller
         self._status_cache = None  # (monotonic time, snapshot or exception)
 
+    def set_auto_control(self, enabled: bool) -> dict:
+        return {"success": True, "auto_control_enabled": self.controller.set_auto_control(enabled)}
+
     def invalidate_status(self):
         self._status_cache = None
 
@@ -65,7 +68,8 @@ class InterfaceService:
                 raise cached[1]
             self.controller.last_snapshot = cached[1]
             return {"snapshot": cached[1], "decision": self.controller.last_decision,
-                    "decisions": dict(self.controller.last_decisions)}
+                    "decisions": dict(self.controller.last_decisions),
+                    "auto_control_enabled": self.controller.auto_control_enabled}
 
     def _select_aircon(self, snapshot, device_id):
         """The unit addressed by device_id. It may be omitted only when the layout configures a single

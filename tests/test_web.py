@@ -186,3 +186,38 @@ def test_status_with_offline_aircon_fallback(tmp_path, monkeypatch):
         data = res.json()
         assert data["snapshot"]["aircon"]["stale"] is True
         assert data["snapshot"]["aircon"]["is_on"] is False
+
+
+def test_ai_control_pause_resume_and_manual_tune(web):
+    client, controller = web
+    assert client.get("/api/ai/control").json() == {"enabled": True}
+    # Populate the snapshot cache before toggling: control state must stay fresh.
+    assert client.get("/api/status").json()["auto_control_enabled"] is True
+    for enabled in (False, True):
+        response = client.post("/api/ai/control", json={"enabled": enabled})
+        assert response.status_code == 200
+        assert response.json() == {"success": True, "auto_control_enabled": enabled}
+        assert controller.auto_control_enabled is enabled
+        assert client.get("/api/ai/control").json() == {"enabled": enabled}
+        assert client.get("/api/status").json()["auto_control_enabled"] is enabled
+        if not enabled:
+            controller.run_all = AsyncMock(wraps=controller.run_all)
+            assert client.post("/api/ai/tune").status_code == 200
+            controller.run_all.assert_awaited_once_with(force=True)
+            assert controller.auto_control_enabled is False
+
+
+@pytest.mark.parametrize("body", [{}, {"enabled": None}, {"enabled": "false"},
+    {"enabled": 0}, {"enabled": []}])
+def test_invalid_ai_control_preserves_state(web, body):
+    client, controller = web
+    assert client.post("/api/ai/control", json=body).status_code == 422
+    assert controller.auto_control_enabled is True
+
+
+def test_ai_control_available_when_devices_are_offline(web):
+    client, controller = web
+    controller.aggregator.collect_snapshot = AsyncMock(side_effect=RuntimeError("offline"))
+    assert client.get("/api/status").status_code == 503
+    assert client.post("/api/ai/control", json={"enabled": False}).status_code == 200
+    assert client.get("/api/ai/control").json() == {"enabled": False}

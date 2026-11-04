@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Request
+from pydantic import BaseModel, StrictBool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -18,6 +19,10 @@ from src.domain.layout import FloorMapLayout
 
 STATIC = Path(__file__).parent / "static"
 logger = logging.getLogger(__name__)
+
+
+class AIControlRequest(BaseModel):
+    enabled: StrictBool
 
 
 def create_app(controller: Optional[AutoAirconController] = None, mock_mode: bool = False,
@@ -78,6 +83,14 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
         """device_id（クエリ）で対象のエアコンを指定する。1台だけなら省略できる。"""
         return await service.control(command, device_id)
 
+    @app.get("/api/ai/control")
+    async def get_ai_control():
+        return {"enabled": service.controller.auto_control_enabled}
+
+    @app.post("/api/ai/control")
+    async def set_ai_control(body: AIControlRequest):
+        return service.set_auto_control(body.enabled)
+
     @app.post("/api/ai/tune")
     async def tune():
         return await service.tune(force=True)
@@ -92,7 +105,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--auto-interval", type=float, default=0,
-                        help="自動運転の間隔（分）。0 なら自動運転しない（手動操作のみ）")
+                        help="通常時間帯の自動運転間隔（分）。就寝時間帯は SLEEP_AUTO_TUNE_INTERVAL_MINUTES を使用。0 なら自動運転しない")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     uvicorn.run(create_app(mock_mode=args.mock,

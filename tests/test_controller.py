@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 import pytest
@@ -11,6 +12,14 @@ from src.core.safety_guard import SafetyGuard
 from src.domain.layout import FloorMapLayout
 from tests.test_ai_engine import snapshot
 from tests.test_safety_guard import decision
+
+
+@pytest.fixture(autouse=True)
+def daytime_clock(monkeypatch):
+    from src.core import ai_engine
+    monkeypatch.setattr(ai_engine, "current_time_jst",
+        lambda: datetime(2026, 11, 5, 12, tzinfo=ai_engine.JST))
+    monkeypatch.setattr("src.core.scheduler.is_sleep_time", lambda dt=None: False)
 
 
 def controller():

@@ -304,6 +304,24 @@ let lastStatus=null,lastSynced='';
 function syncAirconSelect(d){const sel=$('aircon-select');if(!sel)return;const id=d.device_id||d.id;if([...sel.options].some(o=>o.value===id)&&sel.value!==id){sel.value=id;lastStatus&&updateStatus(lastStatus);}}
 // 手動操作フォームを対象エアコンの現在値に合わせる（変化があったときだけ。入力途中の値を3秒ごとに潰さない）
 function syncControlForm(unit,id){if(!unit)return;const direction=$('control-form').elements.air_direction;const supported=unit.air_direction!=null;direction.disabled=!supported;let unsupported=direction.querySelector('[data-unsupported]');if(!supported&&!unsupported){unsupported=document.createElement('option');unsupported.value='';unsupported.textContent='非対応';unsupported.dataset.unsupported='true';direction.prepend(unsupported);}if(supported&&unsupported)unsupported.remove();const vals={power:unit.is_on?'on':'off',mode:unit.operation_mode,target_temperature:unit.target_temperature||26,air_volume:unit.air_volume||'auto',air_direction:supported?unit.air_direction:''};const key=id+'|'+JSON.stringify(vals);if(key===lastSynced)return;lastSynced=key;const form=$('control-form');for(const [name,v]of Object.entries(vals)){const el=form.elements[name];if(!el||v==null)continue;if(el.tagName==='SELECT'&&![...el.options].some(o=>o.value===String(v)))continue;el.value=v;}}
+let autoControlEnabled, autoControlPending=false, autoControlRevision=0;
+function syncAutoControl(enabled){
+  if(typeof enabled!=='boolean')return;
+  autoControlEnabled=enabled;
+  $('auto-control').checked=enabled;
+  $('auto-control').disabled=autoControlPending;
+  $('auto-control-label').textContent=`AI自動制御: ${enabled?'稼働中':'停止中'}`;
+  $('auto-paused').hidden=enabled;
+  document.querySelector('.ai-card').classList.toggle('is-paused',!enabled);
+}
+$('auto-control').onchange=async()=>{
+  const enabled=$('auto-control').checked;
+  autoControlPending=true;autoControlRevision++;$('auto-control').disabled=true;
+  try{const result=await api('/api/ai/control',{enabled});syncAutoControl(result.auto_control_enabled);notice(result.auto_control_enabled?'リアルタイムAI制御を再開しました':'リアルタイムAI制御を停止しました');}
+  catch(e){syncAutoControl(autoControlEnabled);notice(e.message,true);}
+  finally{autoControlPending=false;autoControlRevision++;$('auto-control').disabled=false;}
+};
+async function pollAutoControl(){const revision=autoControlRevision;try{const result=await api('/api/ai/control');if(!autoControlPending&&revision===autoControlRevision)syncAutoControl(result.enabled);}catch{}}
 function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=true;const s=snapshot,a=airconPicker();syncControlForm(a,$('aircon-select')?.value||'');$('human-temp').textContent=fmt(s.human_zone_temp);$('human-humidity').textContent=`${fmt(s.human_zone_humidity)}%`;$('stratification').textContent=`${fmt(s.vertical_temp_diff)}℃`;$('di').textContent=fmt(s.human_zone_di);$('power').textContent=a.stale?'OFF (未接続)':(a.is_on?'ON':'OFF');
   const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['状態',a.stale?'未接続 (オフライン)':'通信正常'],['モード',modes[a.operation_mode]||a.operation_mode],['設定温度',a.target_temperature!=null?`${fmt(a.target_temperature)}℃`:'--'],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
   // 複数台では選択中の機器の判断だけを出す（他の機器の判断を取り違えない）。単一台は従来どおり。
@@ -312,7 +330,7 @@ function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=tru
   else if(multi){$('ai-message').textContent='このエアコンはまだ評価されていません';$('ai-reasoning').textContent='';}
   $('sensor-list').replaceChildren();for(const sensor of s.sensors){const div=document.createElement('div'),name=document.createElement('strong'),value=document.createElement('span');div.className='sensor';name.textContent=sensor.name;value.textContent=`${fmt(sensor.temperature)}℃ · ${fmt(sensor.humidity)}% · DI ${fmt(sensor.heat_index)}`;div.append(name,value);$('sensor-list').append(div);}$('updated').textContent=`測定 ${new Date(s.timestamp).toLocaleTimeString('ja-JP')}`;
 }
-async function poll(){try{const data=await api('/api/status');updateStatus(data);$('connection').textContent='● リアルタイム監視中';}catch(e){$('connection').textContent='接続エラー • 再試行中';$('updated').textContent='表示値は最終取得時点の値です';}}
+async function poll(){const revision=autoControlRevision;await pollAutoControl();try{const data=await api('/api/status');if(!autoControlPending&&revision===autoControlRevision)syncAutoControl(data.auto_control_enabled);updateStatus(data);$('connection').textContent='● リアルタイム監視中';}catch(e){$('connection').textContent='接続エラー • 再試行中';$('updated').textContent='表示値は最終取得時点の値です';}}
 $('tune').onclick=()=>busy($('tune'),async()=>{const result=await api('/api/ai/tune',{});notice(result.executed?'AI診断と制御を実行しました':'AI診断完了：設定を維持します');await poll();});
 $('control-form').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const values=Object.fromEntries(new FormData(e.target));values.target_temperature=Number(values.target_temperature);const id=$('aircon-select')?.value;await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),values);notice('設定を反映しました');await poll();});};
 // ================= 3D 空間ビュー（Three.js r128 + OrbitControls） =================

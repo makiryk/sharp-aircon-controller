@@ -21,6 +21,10 @@ class Settings(BaseModel):
     web_port: int = int(os.getenv("WEB_PORT", "8000"))
     min_change_interval_seconds: int = int(os.getenv("MIN_CHANGE_INTERVAL_SECONDS", "1800"))
     auto_tune_interval_minutes: int = int(os.getenv("AUTO_TUNE_INTERVAL_MINUTES", "20"))
+    sleep_auto_tune_interval_minutes: int = int(os.getenv("SLEEP_AUTO_TUNE_INTERVAL_MINUTES", "60"))
+    sleep_min_change_interval_seconds: int = int(os.getenv("SLEEP_MIN_CHANGE_INTERVAL_SECONDS", "3600"))
+    sleep_start_hour: int = int(os.getenv("SLEEP_START_HOUR", "23"))
+    sleep_end_hour: int = int(os.getenv("SLEEP_END_HOUR", "6"))
     
     layout_file_path: Path = PROJECT_ROOT / "data" / "layout.json"
     layout_example_path: Path = PROJECT_ROOT / "data" / "layout.example.json"

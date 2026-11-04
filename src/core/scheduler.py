@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 from src.config import settings
 from src.core.aggregator import ClimateAggregator
-from src.core.ai_engine import GeminiDecisionEngine
+from src.core.ai_engine import GeminiDecisionEngine, is_sleep_time
 from src.core.safety_guard import SafetyGuard
 from src.adapters.echonet.client import EchonetClient
 from src.domain.climate import AirconState, AirPurifierState, ClimateSpatialSnapshot
@@ -37,7 +37,12 @@ class AutoAirconController:
         self.last_decision = None
         self.last_decisions: Dict[str, AIControlDecision] = {}
         self._last_control_snapshots: Dict[str, ClimateSpatialSnapshot] = {}
+        self.auto_control_enabled: bool = True
         self._lock = asyncio.Lock()
+
+    def set_auto_control(self, enabled: bool) -> bool:
+        self.auto_control_enabled = enabled
+        return self.auto_control_enabled
 
     @property
     def last_change_time(self) -> Optional[datetime]:
@@ -49,8 +54,10 @@ class AutoAirconController:
 
     def _recently_changed(self, key: str) -> bool:
         last = self.last_change_times.get(key)
-        return last is not None and (datetime.now(timezone.utc) - last).total_seconds() \
-            < self.safety_guard.min_change_interval_seconds
+        now = datetime.now(timezone.utc)
+        interval = (settings.sleep_min_change_interval_seconds if is_sleep_time(now)
+                    else self.safety_guard.min_change_interval_seconds)
+        return last is not None and (now - last).total_seconds() < interval
 
     @staticmethod
     def _drop(decision: AIControlDecision, fields, reason: str):
@@ -148,17 +155,23 @@ class AutoAirconController:
         return decision
 
     async def start_loop(self, interval_minutes=None, stop_event: Optional[asyncio.Event] = None):
-        if interval_minutes is None:
-            interval_minutes = settings.auto_tune_interval_minutes
-        if not math.isfinite(interval_minutes) or interval_minutes <= 0:
+        if interval_minutes is not None and (not math.isfinite(interval_minutes) or interval_minutes <= 0):
             raise ValueError("Interval must be positive")
         stop_event = stop_event if stop_event is not None else asyncio.Event()
         while not stop_event.is_set():
             try:
-                await self.run_all()
+                if self.auto_control_enabled:
+                    await self.run_all()
+                else:
+                    logger.info("リアルタイムAI制御は停止中です")
             except Exception:
                 logger.exception("自動運転の実行に失敗しました。次回再試行します")
+            wait_minutes = (settings.sleep_auto_tune_interval_minutes if is_sleep_time()
+                            else settings.auto_tune_interval_minutes if interval_minutes is None
+                            else interval_minutes)
+            if not math.isfinite(wait_minutes) or wait_minutes <= 0:
+                raise ValueError("Interval must be positive")
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval_minutes * 60)
+                await asyncio.wait_for(stop_event.wait(), timeout=wait_minutes * 60)
             except asyncio.TimeoutError:
                 pass

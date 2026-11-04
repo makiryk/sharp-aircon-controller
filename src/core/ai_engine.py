@@ -38,10 +38,21 @@ def current_time_jst():
     return datetime.now(JST)
 
 
+def is_sleep_time(dt: Optional[datetime] = None) -> bool:
+    """Use JST; a naive datetime is treated as an already-local JST time."""
+    now = dt if dt is not None else current_time_jst()
+    if now.tzinfo is not None:
+        now = now.astimezone(JST)
+    start, end = settings.sleep_start_hour, settings.sleep_end_hour
+    if start > end:
+        return now.hour >= start or now.hour < end
+    return start <= now.hour < end
+
+
 def time_context():
     now = current_time_jst()
     hour = now.hour
-    phase = ("sleep" if hour >= 23 or hour < 6 else "morning" if hour < 9
+    phase = ("sleep" if is_sleep_time(now) else "morning" if hour < 9
              else "daytime" if hour < 18 else "evening")
     return {"current_time_jst": now.strftime("%Y-%m-%d %H:%M:%S JST"),
             "time_phase": phase, "time_guideline": TIME_GUIDELINES[phase]}
