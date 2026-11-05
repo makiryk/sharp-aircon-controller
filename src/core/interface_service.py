@@ -8,8 +8,8 @@ from typing import Optional
 
 from src.config import settings
 from src.core.ai_engine import validate_commands
-from src.core.scheduler import aircon_key, purifier_key
-from src.domain.aircon import AirconControlCommand
+from src.core.scheduler import aircon_key, purifier_key, room_matches
+from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
 
 
@@ -130,7 +130,7 @@ class InterfaceService:
             self.invalidate_status()
         return layout
 
-    async def control(self, command: AirconControlCommand, device_id: Optional[str] = None):
+    async def control(self, command: AirconControlCommand, device_id: Optional[str] = None, room: Optional[str] = None):
         # Validate all fields before the first device write.
         command = command.model_copy(deep=True)
         validate_commands(command)
@@ -146,12 +146,32 @@ class InterfaceService:
             raise ValueError("変更する設定を指定してください")
         async with self.controller._lock:
             snapshot = await self.controller.aggregator.collect_snapshot()
-            if command.air_purifier_airflow and not snapshot.air_purifier:
+            if room:
+                kind = "sharp_air_purifier" if any((command.air_purifier_airflow, command.purifier_humidification, command.purifier_mode)) else "sharp_aircon"
+                devices = [d for d in self.controller.aggregator.layout.devices if d.type == kind]
+                matches = [d for d in devices if room in (d.id, d.name)] or [
+                    d for d in devices if room_matches(room, d.zone, d.name, d.id)]
+                if len(matches) != 1:
+                    raise ValueError(f"対象機器を一意に特定できません: {room}")
+                device = matches[0]
+                if kind == "sharp_aircon":
+                    device_id = device.id
+                else:
+                    snapshots = await self.controller.aggregator.collect_snapshots()
+                    snapshot = next((s for s in snapshots if s.air_purifier
+                        and (device.ip_address or settings.sharp_air_purifier_ip) ==
+                            (s.air_purifier.ip_address or settings.sharp_air_purifier_ip)), None)
+                    if snapshot is None:
+                        raise ValueError(f"指定された部屋の機器の状態を取得できません: {room}")
+            purifier_change = any((command.air_purifier_airflow, command.purifier_humidification, command.purifier_mode))
+            if purifier_change and not snapshot.air_purifier:
                 raise ValueError("空気清浄機が見つかりません")
-            if command.air_purifier_airflow and snapshot.air_purifier.stale:
+            if purifier_change and snapshot.air_purifier.stale:
                 raise ValueError("空気清浄機の最新状態を取得できないため操作しません")
             values = dict(power=command.power, mode=command.mode, temp=target,
                           volume=command.air_volume, direction=command.air_direction)
+            if command.plasmacluster:
+                values["plasmacluster"] = command.plasmacluster
             aircon = None
             if any(v is not None for v in values.values()):
                 aircon = self._select_aircon(snapshot, device_id)
@@ -165,10 +185,11 @@ class InterfaceService:
                     if not ok:
                         raise RuntimeError("エアコンが設定を拒否しました")
                     self.controller.record_change(aircon_key(aircon))
-            if command.air_purifier_airflow:
+            if purifier_change:
+                extras = {k: v for k, v in dict(humidification=command.purifier_humidification, mode=command.purifier_mode).items() if v is not None}
                 ok = await asyncio.to_thread(self.controller.echonet_client.set_air_purifier_state,
                     snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip,
-                    volume=command.air_purifier_airflow)
+                    volume=command.air_purifier_airflow, **extras)
                 if not ok:
                     raise RuntimeError("空気清浄機が設定を拒否しました")
                 self.controller.record_change(purifier_key(snapshot.air_purifier))
@@ -177,18 +198,25 @@ class InterfaceService:
         return {"success": True, "message": "設定を反映しました", "commands_applied": command,
                 "device_id": aircon.device_id if aircon else None}
 
-    async def tune(self, force=False):
+    async def tune(self, force=False, user_feedback=None, room=None):
+        if user_feedback is not None:
+            user_feedback = UserFeedback.model_validate(user_feedback).model_dump(exclude_unset=True)
+        if room is not None:
+            user_feedback = UserFeedback.model_validate({**(user_feedback or {}), "room": room}).model_dump(exclude_unset=True)
+        room = (user_feedback or {}).get("room")
         try:
-            results = await self.controller.run_all(force=force)
+            results = await self.controller.run_all(force=force, **({"user_feedback": user_feedback} if user_feedback is not None else {}))
         finally:
             self.invalidate_status()
         units = [{"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
                   "executed": d.should_change, "reasoning": d.reasoning, "user_message": d.user_message_ja,
                   "commands_applied": d.commands if d.should_change else None} for s, d in results]
+        if not results:
+            raise ValueError("診断対象の機器がありません")
         snapshot, decision = results[0]
         # Top-level fields describe the first unit for single-aircon clients; `units` covers all of them.
         return {"snapshot": snapshot, "decision": decision, "executed": any(u["executed"] for u in units),
                 "reasoning": decision.reasoning,
-                "user_message": " / ".join(f'{u["name"] or u["device_id"]}: {u["user_message"]}' for u in units)
-                if len(units) > 1 else decision.user_message_ja,
+                "user_message": (f"{room}: " if room else "") + (" / ".join(f'{u["name"] or u["device_id"]}: {u["user_message"]}' for u in units)
+                if len(units) > 1 else decision.user_message_ja),
                 "commands_applied": decision.commands if decision.should_change else None, "units": units}

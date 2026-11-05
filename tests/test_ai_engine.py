@@ -54,6 +54,66 @@ def snapshot(temp=25, humidity=40, si=0):
         human_zone_di=sensor.heat_index)
 
 
+@pytest.mark.parametrize("feeling,field,value", [
+    ("cold", "target_temperature", 27), ("hot", "target_temperature", 25),
+    ("hot", "air_volume", "med"), ("humid", "mode", "dry"),
+    ("breeze_annoying", "air_direction", "horizontal"),
+    ("too_loud", "air_volume", "silent"),
+])
+async def test_user_feedback(feeling, field, value):
+    from src.domain.aircon import UserFeedback
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(
+        snapshot(), UserFeedback(feeling=feeling))
+    assert result.should_change
+    assert getattr(result.commands, field) == value
+    assert "ユーザーフィードバック" in result.reasoning
+    assert "ユーザーフィードバック" in result.user_message_ja
+
+
+@pytest.mark.parametrize("mode,current,feeling,expected", [
+    ("cool", 30, "cold", None), ("cool", 18, "hot", None),
+    ("heat", 25, "cold", 26), ("auto", None, "cold", None),
+])
+async def test_feedback_bounds_and_unknown_setting(mode, current, feeling, expected):
+    s = snapshot()
+    s.aircon.operation_mode, s.aircon.target_temperature = mode, current
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s, {"feeling": feeling})
+    assert result.commands.target_temperature == expected
+    if mode == "heat":
+        assert result.commands.air_direction == "lower"
+
+
+async def test_feedback_after_gemini_failure_and_comment():
+    engine = GeminiDecisionEngine(api_key="test")
+    engine._request = AsyncMock(side_effect=ValueError("invalid response"))
+    result = await engine.evaluate_climate(snapshot(), {"comment": "寒い"})
+    assert result.commands.target_temperature == 27
+
+
+async def test_feedback_does_not_start_stopped_unit():
+    s = snapshot()
+    s.aircon.is_on = False
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s, {"feeling": "hot"})
+    assert not result.should_change
+
+
+async def test_feedback_model_sent_to_gemini(monkeypatch):
+    import json
+    from src.domain.aircon import UserFeedback
+    def respond(request):
+        payload = json.loads(request.content)
+        content = json.loads(payload["contents"][0]["parts"][0]["text"])
+        assert content["user_preference"] == {"feeling": "cold", "comment": "寒い", "room": "寝室"}
+        assert "最優先" in payload["systemInstruction"]["parts"][0]["text"]
+        decision = {"should_change": False, "commands": {}, "reasoning": "ok", "user_message_ja": "ok"}
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(decision)}]}}]})
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: factory(**kw, transport=httpx.MockTransport(respond)))
+    result = await GeminiDecisionEngine(api_key="test").evaluate_climate(
+        snapshot(), UserFeedback(feeling="cold", comment="寒い", room="寝室"))
+    assert result.reasoning == "ok"
+
+
 @pytest.mark.parametrize("temp,humidity,si,field,value", [
     (23, 50, 0, "target_temperature", 27),
     (25, 70, 0, "mode", "dry"),
@@ -115,3 +175,94 @@ async def test_json_api(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: factory(**kw, transport=httpx.MockTransport(respond)))
     result = await GeminiDecisionEngine(api_key="test").evaluate_climate(snapshot(), {"priority": "comfort"})
     assert result.reasoning == "安定"
+
+
+@pytest.mark.parametrize("feeling,current,expected", [
+    ("cold", 29, 30), ("cold", 30, None), ("cold", 31, 30),
+    ("hot", 19, 18), ("hot", 18, None), ("hot", 17, 18),
+])
+async def test_feedback_temperature_guard_formula(feeling, current, expected):
+    s = snapshot()
+    s.aircon.target_temperature = current
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s, {"feeling": feeling})
+    assert result.commands.target_temperature == expected
+
+
+async def test_feedback_message_preserves_control_reasons():
+    engine = GeminiDecisionEngine(mock_mode=True)
+    baseline = await engine.evaluate_climate(snapshot(25, 70, 3))
+    result = await engine.evaluate_climate(snapshot(25, 70, 3), {"feeling": "too_loud", "comment": "quiet"})
+    for reason in baseline.reasoning.split("\u3002"):
+        assert reason in result.user_message_ja
+    assert result.user_message_ja == result.reasoning
+
+
+@pytest.mark.parametrize("mode", ["cool", "heat", "dry", "auto"])
+@pytest.mark.parametrize("direction", ["auto", None])
+async def test_baby_floor_protection_overrides_hot_feedback(mode, direction):
+    from src.domain.layout import HouseholdProfile
+    s = snapshot(29, 60, 4)
+    s.household = HouseholdProfile(has_baby=True)
+    s.aircon.operation_mode, s.aircon.air_direction = mode, direction
+    s.sensors.append(SensorMetric("floor", "floor", 22, 50, 68, 0, 0, .2, "floor", False, False))
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s, {"feeling": "hot"})
+    assert result.commands.target_temperature == 27
+    assert result.commands.mode is None
+    assert result.commands.air_direction == ("horizontal" if direction else None)
+    assert result.commands.air_volume in ("low", "silent")
+    assert "????????" in result.reasoning
+    assert "23???" in result.user_message_ja
+
+
+async def test_baby_unknown_setting_and_purifier_floor_temperature():
+    from src.domain.layout import HouseholdProfile
+    s = snapshot(29, 60)
+    s.household = HouseholdProfile(has_baby=True)
+    s.aircon.target_temperature = None
+    s.air_purifier.temperature = 22
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s)
+    assert result.commands.mode == "fan"
+    assert result.commands.target_temperature is None
+
+
+@pytest.mark.parametrize("on,volume,expected", [(False, "low", "low"), (True, "auto", "low"),
+    (True, "silent", "low"), (True, "high", None)])
+async def test_pets_purifier_circulation(on, volume, expected):
+    from src.domain.layout import HouseholdProfile
+    s = snapshot()
+    s.household = HouseholdProfile(has_pets=True)
+    s.aircon.is_on = False
+    s.air_purifier.is_on, s.air_purifier.air_volume = on, volume
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s)
+    assert result.commands.air_purifier_airflow == expected
+    assert "???????" in result.reasoning
+
+
+async def test_household_stability_and_elderly():
+    from src.domain.layout import HouseholdProfile
+    s = snapshot()
+    s.household = HouseholdProfile(has_baby=True, has_elderly=True)
+    s.aircon.air_volume, s.aircon.air_direction = "low", "horizontal"
+    result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s)
+    assert not result.should_change
+    assert "???????" in result.user_message_ja
+
+
+async def test_household_sent_as_structured_gemini_context(monkeypatch):
+    import json
+    from src.domain.layout import HouseholdProfile
+    s = snapshot()
+    s.household = HouseholdProfile(has_baby=True, has_pets=True, has_elderly=True, notes="????")
+    def respond(request):
+        payload = json.loads(request.content)
+        context = json.loads(payload["contents"][0]["parts"][0]["text"])
+        assert context["snapshot"]["household"] == s.household.model_dump()
+        prompt = payload["systemInstruction"]["parts"][0]["text"]
+        for flag in ("has_baby", "has_pets", "has_elderly"):
+            assert flag in prompt
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(
+            {"should_change": False, "commands": {}, "reasoning": "?????", "user_message_ja": "??"})}]}}]})
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: factory(**kw, transport=httpx.MockTransport(respond)))
+    result = await GeminiDecisionEngine(api_key="test").evaluate_climate(s)
+    assert result.reasoning == "?????"

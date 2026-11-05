@@ -10,10 +10,23 @@ EHD = bytes.fromhex("1081")
 SEOJ = bytes.fromhex("05ff01")
 AIRCON = bytes.fromhex("013001")
 AIR_PURIFIER = bytes.fromhex("013501")
+PURIFIER_MODES = {name: bytes.fromhex("01010000" + code + "00" * 22)
+                  for name, code in {"auto": "10", "sleep": "11", "pollen": "13",
+                                     "quiet": "14", "medium": "15", "high": "16", "effective": "40"}.items()}
+HUMIDIFICATION = {"on": bytes.fromhex("000900000000000000000000000000FF0000000000000000000000"),
+                  "off": bytes.fromhex("000900000000000000000000000000000000000000000000000000")}
 NODE_PROFILE = bytes.fromhex("0ef001")
 MODES = {"auto": 0x41, "cool": 0x42, "heat": 0x43, "dry": 0x44, "fan": 0x45}
 VOLUMES = {"auto": 0x41, "silent": 0x31, "low": 0x32, "med": 0x33, "high": 0x35}
 DIRECTIONS = {"auto": 0x41, "horizontal": 0x42, "lower": 0x43}
+
+
+# Byte offsets confirmed against an actual KI-LS50 device 0xF1 dump.
+F1_ILLUMINANCE_OFFSET = 1
+F1_TEMPERATURE_OFFSET = 3
+F1_HUMIDITY_OFFSET = 4
+F1_PM25_OFFSET = 28
+F1_MIN_LENGTH = F1_PM25_OFFSET + 1
 
 
 def encode_packet(tid, deoj, esv, properties, seoj=SEOJ):
@@ -164,16 +177,22 @@ class EchonetClient:
             return AirconState(True, "cool", 25, "auto", "auto", 27, 30, ip)
         p = self._request(ip, AIRCON, 0x62, dict.fromkeys([0x80, 0xB0, 0xB3, 0xA0, 0xA4, 0xBB, 0xBE], b""))
         # SHARP units leave A4 (vertical direction) empty, and report B3=0xFD (undefined) in auto mode.
+        try:
+            cf = self._request(ip, AIRCON, 0x62, {0xCF: b""}).get(0xCF)
+        except (ValueError, OSError):
+            cf = None
         target = _value(p, 0xB3, optional=True)
         return AirconState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xB0, MODES),
                            target if target is not None and 0 <= target <= 50 else None,
                            _value(p, 0xA0, VOLUMES), _value(p, 0xA4, DIRECTIONS, optional=True),
-                           _value(p, 0xBB, signed=True), _value(p, 0xBE, signed=True, optional=True), ip)
+                           _value(p, 0xBB, signed=True), _value(p, 0xBE, signed=True, optional=True), ip,
+                           plasmacluster={b"\x41": True, b"\x42": False}.get(cf))
 
-    def set_aircon_state(self, ip, power=None, mode=None, temp=None, volume=None, direction=None):
+    def set_aircon_state(self, ip, power=None, mode=None, temp=None, volume=None, direction=None, plasmacluster=None):
         p = {}
         for epc, value, mapping in [(0x80, power, {"on": 0x30, "off": 0x31}), (0xB0, mode, MODES),
-                                    (0xA0, volume, VOLUMES), (0xA4, direction, DIRECTIONS)]:
+                                    (0xA0, volume, VOLUMES), (0xA4, direction, DIRECTIONS),
+                                    (0xCF, plasmacluster, {"on": 0x41, "off": 0x42})]:
             if value is not None:
                 if value not in mapping:
                     raise ValueError(f"Unsupported property value: {value}")
@@ -189,19 +208,51 @@ class EchonetClient:
         result = self._request(ip, AIRCON, 0x61, p)
         return all(data == b"" for data in result.values())
 
-    def set_air_purifier_state(self, ip, volume=None):
-        if volume not in ("auto", "low", "med", "high"):
-            raise ValueError("Unsupported air purifier volume")
+    def set_air_purifier_state(self, ip, volume=None, humidification=None, mode=None):
+        writes = []
+        if volume is not None:
+            if volume not in ("auto", "low", "med", "high"):
+                raise ValueError("Unsupported air purifier volume")
+            writes.append({0xA0: bytes([VOLUMES[volume]])})
+        for value, mapping in ((humidification, HUMIDIFICATION), (mode, PURIFIER_MODES)):
+            if value is not None:
+                if value not in mapping:
+                    raise ValueError("Unsupported air purifier setting")
+                writes.append({0xF3: mapping[value]})
         if self.mock_mode:
             return True
-        result = self._request(ip, AIR_PURIFIER, 0x61, {0xA0: bytes([VOLUMES[volume]])})
-        return all(data == b"" for data in result.values())
+        for properties in writes:
+            result = self._request(ip, AIR_PURIFIER, 0x61, properties)
+            if any(data != b"" for data in result.values()):
+                return False
+        return True
 
     def get_air_purifier_state(self, ip):
         if self.mock_mode:
-            return AirPurifierState(True, "auto", 24, 55, "clean", ip)
-        p = self._request(ip, AIR_PURIFIER, 0x62, dict.fromkeys([0x80, 0xA0, 0xBA, 0xBB, 0xC1], b""))
+            return AirPurifierState(True, "auto", 24, 55, "clean", ip, illuminance="bright", pm25=5)
+        standard = dict.fromkeys([0x80, 0xA0, 0xBA, 0xBB, 0xC1], b"")
+        try:
+            p = self._request(ip, AIR_PURIFIER, 0x62, {**standard, 0xF1: b"", 0xF3: b""})
+        except ValueError:
+            p = self._request(ip, AIR_PURIFIER, 0x62, standard)
+        data = p.get(0xF1, b"")
+        temperature = _value(p, 0xBB, signed=True, optional=True)
         humidity = _value(p, 0xBA, optional=True)
+        if humidity is not None and humidity > 100:
+            humidity = None
+        illuminance = pm25 = None
+        # Partial/unsupported vendor payloads must not supply sensor readings.
+        if len(data) >= F1_MIN_LENGTH:
+            if temperature is None:
+                temp = int.from_bytes(data[F1_TEMPERATURE_OFFSET:F1_TEMPERATURE_OFFSET + 1], "big", signed=True)
+                temperature = temp if -127 <= temp <= 125 else None
+            if humidity is None:
+                value = data[F1_HUMIDITY_OFFSET]
+                humidity = value if 0 <= value <= 100 else None
+            illuminance = {0: "bright", 1: "dark"}.get(data[F1_ILLUMINANCE_OFFSET])
+            value = data[F1_PM25_OFFSET]
+            pm25 = value if 0 <= value <= 255 else None
         return AirPurifierState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xA0, VOLUMES),
-            _value(p, 0xBB, signed=True, optional=True), humidity if humidity is not None and humidity <= 100 else None,
-            _value(p, 0xC1, {"dirty": 0x41, "clean": 0x42}, optional=True) or "clean", ip)
+            temperature, humidity,
+            _value(p, 0xC1, {"dirty": 0x41, "clean": 0x42}, optional=True) or "clean", ip, illuminance=illuminance, pm25=pm25,
+            humidifying={HUMIDIFICATION["on"]: True, HUMIDIFICATION["off"]: False}.get(p.get(0xF3)))

@@ -32,7 +32,7 @@ def structured(result):
 async def test_tool_discovery_and_schemas(server):
     mcp, _ = server
     tools = {t.name: t for t in await mcp.list_tools()}
-    assert set(tools) == {"get_climate_metrics", "get_aircon_state", "set_aircon_mode", "get_floor_map", "run_ai_auto_tune"}
+    assert set(tools) == {"get_climate_metrics", "get_aircon_state", "set_aircon_mode", "get_floor_map", "run_ai_auto_tune", "diagnose_and_tune", "aircon_plasmacluster", "purifier_humidify", "purifier_mode"}
     assert set(tools["set_aircon_mode"].inputSchema["properties"]) == {"power", "mode", "temperature", "air_volume", "air_direction", "device_id"}
     assert tools["run_ai_auto_tune"].inputSchema["properties"]["force"]["default"] is False
 
@@ -63,6 +63,15 @@ async def test_all_tools(server):
     assert controller.run_all.call_args.kwargs == {"force":True}
 
 
+async def test_mcp_feedback_alias(server):
+    mcp, controller = server
+    controller.ai_engine.evaluate_climate = AsyncMock(wraps=controller.ai_engine.evaluate_climate)
+    result = structured(await mcp.call_tool("diagnose_and_tune", {"feeling": "cold", "comment": "寒い"}))
+    assert controller.ai_engine.evaluate_climate.call_args.kwargs["user_preference"] == {
+        "feeling": "cold", "comment": "寒い"}
+    assert "ユーザーフィードバック" in result["reasoning"]
+
+
 @pytest.mark.parametrize("values", [{"mode":"invalid"}, {"temperature":26.5}, {"temperature":100}])
 async def test_rejected_control(server, values):
     mcp, controller = server
@@ -79,7 +88,20 @@ async def test_stdio_real_client_handshake(entry):
         async with ClientSession(read, write) as session:
             await session.initialize()
             tools = await session.list_tools()
-            assert len(tools.tools) == 5
+            assert len(tools.tools) == 9
             result = await session.call_tool("get_climate_metrics", {})
             assert not result.isError
             assert len(json.loads(result.content[0].text)["sensors"]) == 3
+
+
+@pytest.mark.parametrize("tool,args,field,value", [
+    ("aircon_plasmacluster", {"action": "on"}, "plasmacluster", "on"),
+    ("purifier_humidify", {"action": "off"}, "humidification", "off"),
+    ("purifier_mode", {"mode": "effective"}, "mode", "effective")])
+async def test_new_control_tools(server, tool, args, field, value):
+    mcp, controller = server
+    controller.echonet_client.set_air_purifier_state = Mock(return_value=True)
+    result = structured(await mcp.call_tool(tool, args))
+    assert result["success"]
+    mock = controller.echonet_client.set_aircon_state if tool == "aircon_plasmacluster" else controller.echonet_client.set_air_purifier_state
+    assert mock.call_args.kwargs[field] == value

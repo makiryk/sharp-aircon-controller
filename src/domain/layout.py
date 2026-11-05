@@ -60,7 +60,15 @@ class WallItem(BaseModel):
     thickness: float = 0.1
 
 
+class HouseholdProfile(BaseModel):
+    has_baby: bool = False
+    has_pets: bool = False
+    has_elderly: bool = False
+    notes: Optional[str] = None
+
+
 class FloorMapLayout(BaseModel):
+    household: HouseholdProfile = Field(default_factory=HouseholdProfile)
     floor: FloorDimension = Field(default_factory=FloorDimension)
     rooms: List[RoomArea] = Field(default_factory=list)
     walls: List[WallItem] = Field(default_factory=list)

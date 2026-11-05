@@ -2,6 +2,8 @@
 import asyncio
 import logging
 import math
+import re
+import unicodedata
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 from src.config import settings
@@ -21,6 +23,30 @@ def aircon_key(aircon: AirconState) -> str:
 
 def purifier_key(purifier: AirPurifierState) -> str:
     return f"purifier:{purifier.ip_address or settings.sharp_air_purifier_ip}"
+
+
+def room_matches(room, *values):
+    """Normalize room aliases while retaining specific device/location suffixes."""
+    def normalize(value):
+        value = unicodedata.normalize("NFKC", value or "").casefold()
+        for alias, canonical in (("リビング", "living"), ("居間", "living"),
+                                 ("寝室", "bedroom"), ("和室", "washitsu"),
+                                 ("書斎", "study"), ("子供部屋", "kids"), ("子ども部屋", "kids")):
+            value = value.replace(alias, canonical)
+        return re.sub(r"[\W_]+", "", value)
+    target = normalize(room)
+    return bool(target) and any(target in normalize(value) for value in values)
+
+
+def select_room_snapshots(snapshots, room):
+    if not room:
+        return snapshots
+    # An exact device identifier/name takes precedence over a broader room match.
+    exact = [s for s in snapshots if room in (s.aircon.device_id, s.aircon.name)]
+    selected = exact or [s for s in snapshots if room_matches(room, s.zone, s.aircon.name, s.aircon.device_id)]
+    if not selected:
+        raise ValueError(f"指定された部屋・機器が見つかりません: {room}")
+    return selected
 
 
 class AutoAirconController:
@@ -69,13 +95,15 @@ class AutoAirconController:
         if not any(v is not None for v in command.model_dump().values()):
             decision.should_change = False
 
-    async def run_all(self, force=False, dry_run=False) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
+    async def run_all(self, force=False, dry_run=False, user_feedback=None) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
         async with self._lock:
             snapshots = await self.aggregator.collect_snapshots()
+            room = user_feedback.get("room") if isinstance(user_feedback, dict) else getattr(user_feedback, "room", None)
+            snapshots = select_room_snapshots(snapshots, room)
             results, errors = [], []
             for snapshot in snapshots:
                 try:
-                    results.append((snapshot, await self._run_unit(snapshot, force, dry_run)))
+                    results.append((snapshot, await self._run_unit(snapshot, force, dry_run, user_feedback)))
                 except Exception as exc:  # one failing unit must not stop the others
                     logger.warning("エアコン %s の制御に失敗: %s", aircon_key(snapshot.aircon), exc)
                     errors.append(exc)
@@ -85,13 +113,15 @@ class AutoAirconController:
                 raise errors[0]
             return results
 
-    async def run_once(self, force=False, dry_run=False) -> Tuple[ClimateSpatialSnapshot, AIControlDecision]:
+    async def run_once(self, force=False, dry_run=False, user_feedback=None) -> Tuple[ClimateSpatialSnapshot, AIControlDecision]:
         """Run every unit; return the first unit's result (single-aircon compatible)."""
-        return (await self.run_all(force=force, dry_run=dry_run))[0]
+        return (await self.run_all(force=force, dry_run=dry_run, user_feedback=user_feedback))[0]
 
-    async def _run_unit(self, snapshot: ClimateSpatialSnapshot, force: bool, dry_run: bool) -> AIControlDecision:
+    async def _run_unit(self, snapshot: ClimateSpatialSnapshot, force: bool, dry_run: bool, user_feedback=None) -> AIControlDecision:
         key = aircon_key(snapshot.aircon)
-        decision = await self.ai_engine.evaluate_climate(snapshot)
+        decision = await self.ai_engine.evaluate_climate(snapshot, **({"user_preference": user_feedback} if user_feedback is not None else {}))
+        if decision.commands.plasmacluster == "keep":
+            decision.commands.plasmacluster = None
         # B3 supports integer Celsius; round toward the present setting.
         target = decision.commands.target_temperature
         if target is not None and math.isfinite(target):
@@ -105,16 +135,26 @@ class AutoAirconController:
         # Bounds/validation from SafetyGuard; the anti-chattering interval is applied here per device, so an
         # aircon waiting out its interval does not also hold back the purifier (and vice versa).
         decision = self.safety_guard.filter_decision(decision, snapshot.aircon, None, force)
-        aircon_fields = ("power", "mode", "target_temperature", "air_volume", "air_direction")
+        aircon_fields = ("power", "mode", "target_temperature", "air_volume", "air_direction", "plasmacluster")
         if not force and self._recently_changed(key):
             self._drop(decision, aircon_fields, "チャタリング防止インターバル待機中")
         if snapshot.aircon.stale:
             self._drop(decision, aircon_fields, "エアコンの最新状態を取得できないため操作しません")
         purifier = snapshot.air_purifier
+        room = user_feedback.get("room") if isinstance(user_feedback, dict) else getattr(user_feedback, "room", None)
+        if room and purifier:
+            devices = self.aggregator.layout.devices
+            ac = next((d for d in devices if d.id == snapshot.aircon.device_id), None)
+            local = [d for d in devices if d.type == "sharp_air_purifier"
+                     and ac and ac.zone and d.zone == ac.zone
+                     and (d.ip_address or settings.sharp_air_purifier_ip) == (purifier.ip_address or settings.sharp_air_purifier_ip)]
+            if not local:
+                self._drop(decision, ("air_purifier_airflow", "purifier_humidification", "purifier_mode"),
+                           "指定位置に属さない空気清浄機は操作しません")
         if purifier and purifier.stale:
-            self._drop(decision, ("air_purifier_airflow",), "空気清浄機の最新状態を取得できないため操作しません")
+            self._drop(decision, ("air_purifier_airflow", "purifier_humidification", "purifier_mode"), "空気清浄機の最新状態を取得できないため操作しません")
         elif purifier and not force and self._recently_changed(purifier_key(purifier)):
-            self._drop(decision, ("air_purifier_airflow",), "空気清浄機はチャタリング防止インターバル待機中")
+            self._drop(decision, ("air_purifier_airflow", "purifier_humidification", "purifier_mode"), "空気清浄機はチャタリング防止インターバル待機中")
         previous = self._last_control_snapshots.get(key)
         if previous is not None and not force:
             stable = (abs(snapshot.human_zone_temp - previous.human_zone_temp) <= self.safety_guard.deadband_temp
@@ -133,10 +173,13 @@ class AutoAirconController:
         if decision.should_change and not dry_run:
             command = decision.commands
             airflow = command.air_purifier_airflow
-            if airflow and not snapshot.air_purifier:
+            purifier_change = any((airflow, command.purifier_humidification, command.purifier_mode))
+            if purifier_change and not snapshot.air_purifier:
                 raise RuntimeError("Air purifier state unavailable")
             ac_values = dict(power=command.power, mode=command.mode, temp=command.target_temperature,
                              volume=command.air_volume, direction=command.air_direction)
+            if command.plasmacluster and command.plasmacluster != "keep":
+                ac_values["plasmacluster"] = command.plasmacluster
             if any(v is not None for v in ac_values.values()):
                 ok = await asyncio.to_thread(self.echonet_client.set_aircon_state,
                     snapshot.aircon.ip_address or settings.sharp_aircon_ip, **ac_values)
@@ -145,9 +188,10 @@ class AutoAirconController:
                 self.record_change(key)
                 # Deadband baseline = conditions at the last successful write (not merely the last cycle).
                 self._last_control_snapshots[key] = snapshot
-            if airflow:
+            if purifier_change:
+                extras = {k: v for k, v in dict(humidification=command.purifier_humidification, mode=command.purifier_mode).items() if v is not None}
                 ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,
-                    snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip, volume=airflow)
+                    snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip, volume=airflow, **extras)
                 if not ok:
                     raise RuntimeError("Air purifier command rejected")
                 self.record_change(purifier_key(snapshot.air_purifier))

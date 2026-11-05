@@ -1,7 +1,18 @@
-from typing import Optional
-from pydantic import BaseModel
+from typing import Literal, Optional
+from pydantic import BaseModel, ConfigDict, Field
+
+class UserFeedback(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    room: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    feeling: Optional[Literal["clear", "cold", "hot", "humid", "breeze_annoying", "too_loud", "breeze", "quiet"]] = None
+    comment: Optional[str] = Field(default=None, max_length=200)
+
 
 class AirconControlCommand(BaseModel):
+    plasmacluster: Optional[Literal["on", "off", "keep"]] = None
+    purifier_humidification: Optional[Literal["on", "off"]] = None
+    purifier_mode: Optional[Literal["auto", "sleep", "pollen", "quiet", "medium", "high", "effective"]] = None
     power: Optional[str] = None          # "on" / "off" / "keep"
     mode: Optional[str] = None           # "cool" / "heat" / "dry" / "fan" / "auto" / "keep"
     target_temperature: Optional[float] = None # 18.0〜30.0

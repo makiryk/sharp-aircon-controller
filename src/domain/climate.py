@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional
+from src.domain.layout import HouseholdProfile
 
 def calculate_discomfort_index(temp_celsius: float, humidity_percent: float) -> float:
     """不快指数 (Discomfort Index: DI) を計算する
@@ -36,6 +37,7 @@ class AirconState:
     device_id: Optional[str] = None  # レイアウト上の機器 ID（複数台の区別に使う）
     name: Optional[str] = None
     stale: bool = False  # 今回の取得に失敗し、キャッシュ（最大15分前）の値。制御の書き込みには使わない
+    plasmacluster: Optional[bool] = None
 
 @dataclass
 class AirPurifierState:
@@ -46,6 +48,10 @@ class AirPurifierState:
     air_quality: str = "clean"  # clean / dirty
     ip_address: Optional[str] = None
     stale: bool = False  # キャッシュの値（AirconState.stale と同じ）
+
+    illuminance: Optional[str] = None
+    pm25: Optional[int] = None
+    humidifying: Optional[bool] = None
 
 @dataclass
 class ClimateSpatialSnapshot:
@@ -64,4 +70,5 @@ class ClimateSpatialSnapshot:
     human_zone_humidity: float = 0.0    # 人の居場所の湿度
     human_zone_di: float = 0.0          # 人の居場所の不快指数
     aircons: List[AirconState] = field(default_factory=list)  # 取得できた全エアコン（aircon は制御・表示の対象）
+    household: Optional[HouseholdProfile] = None
     zone: Optional[str] = None          # この snapshot が対象とする zone（None は全体）

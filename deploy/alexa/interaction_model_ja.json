@@ -1,0 +1,215 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "おうちえーあい",
+      "intents": [
+        {
+          "name": "ComfortFeedbackIntent",
+          "slots": [
+            {
+              "name": "feeling",
+              "type": "Feeling"
+            },
+            {
+              "name": "room",
+              "type": "Room"
+            }
+          ],
+          "samples": [
+            "{feeling}",
+            "なんだか {feeling}",
+            "{room} が {feeling}",
+            "{room} の {feeling}",
+            "{room} {feeling}"
+          ]
+        },
+        {
+          "name": "HumidifierIntent",
+          "slots": [
+            {
+              "name": "action",
+              "type": "Action"
+            },
+            {
+              "name": "room",
+              "type": "Room"
+            }
+          ],
+          "samples": [
+            "加湿を {action}",
+            "加湿 {action}",
+            "{room} の加湿を {action}"
+          ]
+        },
+        {
+          "name": "PlasmaclusterIntent",
+          "slots": [
+            {
+              "name": "action",
+              "type": "Action"
+            },
+            {
+              "name": "room",
+              "type": "Room"
+            }
+          ],
+          "samples": [
+            "プラズマクラスターを {action}",
+            "{room} のプラズマクラスターを {action}"
+          ]
+        },
+        {
+          "name": "StatusIntent",
+          "samples": [
+            "今の温度は",
+            "室温を教えて",
+            "湿度を教えて",
+            "運転状態を教えて",
+            "{room} の室温を教えて",
+            "{room} の湿度を教えて",
+            "{room} の運転状態を教えて"
+          ],
+          "slots": [
+            {
+              "name": "room",
+              "type": "Room"
+            }
+          ]
+        },
+        {
+          "name": "AMAZON.HelpIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.StopIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.FallbackIntent",
+          "samples": []
+        }
+      ],
+      "types": [
+        {
+          "name": "Feeling",
+          "values": [
+            {
+              "name": {
+                "value": "寒い"
+              }
+            },
+            {
+              "name": {
+                "value": "暑い"
+              }
+            },
+            {
+              "name": {
+                "value": "蒸し暑い"
+              }
+            },
+            {
+              "name": {
+                "value": "風が当たる"
+              }
+            },
+            {
+              "name": {
+                "value": "静かにして"
+              }
+            },
+            {
+              "name": {
+                "value": "うるさい"
+              }
+            },
+            {
+              "name": {
+                "value": "じめじめする"
+              }
+            }
+          ]
+        },
+        {
+          "name": "Action",
+          "values": [
+            {
+              "name": {
+                "value": "つけて"
+              }
+            },
+            {
+              "name": {
+                "value": "消して"
+              }
+            },
+            {
+              "name": {
+                "value": "オン"
+              }
+            },
+            {
+              "name": {
+                "value": "オフ"
+              }
+            },
+            {
+              "name": {
+                "value": "入れて"
+              }
+            },
+            {
+              "name": {
+                "value": "止めて"
+              }
+            }
+          ]
+        },
+        {
+          "name": "Room",
+          "values": [
+            {
+              "name": {
+                "value": "リビング"
+              }
+            },
+            {
+              "name": {
+                "value": "寝室"
+              }
+            },
+            {
+              "name": {
+                "value": "和室"
+              }
+            },
+            {
+              "name": {
+                "value": "書斎"
+              }
+            },
+            {
+              "name": {
+                "value": "子供部屋"
+              }
+            },
+            {
+              "name": {
+                "value": "部屋"
+              }
+            },
+            {
+              "name": {
+                "value": "居間"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

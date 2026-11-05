@@ -63,10 +63,28 @@ def create_server(controller=None, mock_mode=False) -> FastMCP:
         return operations().controller.aggregator.layout.model_dump(mode="json")
 
     @server.tool()
-    async def run_ai_auto_tune(force: bool = False) -> dict:
+    async def run_ai_auto_tune(force: bool = False, feeling: Optional[str] = None,
+                               comment: Optional[str] = None, room: Optional[str] = None) -> dict:
         """AIによる診断と最適化制御を実行。forceは変更間隔制限を省略します。"""
-        return jsonable_encoder(await operations().tune(force=force))
+        return jsonable_encoder(await operations().tune(force=force, user_feedback=
+            {"feeling": feeling, "comment": comment} if feeling or comment else None, room=room))
 
+    @server.tool()
+    async def aircon_plasmacluster(action: str, device_id: Optional[str] = None) -> dict:
+        """プラズマクラスターをon/offに設定。複数台はdevice_id必須。"""
+        return jsonable_encoder(await operations().control(AirconControlCommand(plasmacluster=action), device_id))
+
+    @server.tool()
+    async def purifier_humidify(action: str) -> dict:
+        """空気清浄機の加湿をon/offに設定します。"""
+        return jsonable_encoder(await operations().control(AirconControlCommand(purifier_humidification=action)))
+
+    @server.tool()
+    async def purifier_mode(mode: str) -> dict:
+        """空気清浄機のauto/sleep/pollen/quiet/medium/high/effectiveモードを設定します。"""
+        return jsonable_encoder(await operations().control(AirconControlCommand(purifier_mode=mode)))
+
+    server.tool(name="diagnose_and_tune")(run_ai_auto_tune)
     return server
 
 

@@ -1,0 +1,46 @@
+{
+  "manifest": {
+    "publishingInformation": {
+      "locales": {
+        "ja-JP": {
+          "name": "おうちAI",
+          "summary": "SHARPエアコンと空気清浄機を最適化するAIスマート空調スキル",
+          "description": "体感フィードバック（暑い・寒い・蒸し暑いなど）や加湿、プラズマクラスターの操作を音声で行えます。",
+          "examplePhrases": [
+            "アレクサ、おうちえーあいを開いて",
+            "アレクサ、おうちえーあいで寒い",
+            "アレクサ、おうちえーあいで室温を教えて"
+          ],
+          "keywords": [
+            "エアコン",
+            "空気清浄機",
+            "シャープ",
+            "スマートホーム"
+          ]
+        }
+      },
+      "isAvailableWorldwide": false,
+      "testingInstructions": "自作サーバーのエンドポイント(/api/alexa/skill)に接続してテストします。",
+      "category": "SMART_HOME",
+      "distributionCountries": [
+        "JP"
+      ]
+    },
+    "apis": {
+      "custom": {
+        "endpoint": {
+          "uri": "https://aircon.example.com/api/alexa/skill"
+        },
+        "interfaces": []
+      }
+    },
+    "manifestVersion": "1.0",
+    "privacyAndCompliance": {
+      "allowsPurchases": false,
+      "usesPersonalInfo": false,
+      "isChildDirected": false,
+      "isExportCompliant": true,
+      "containsAds": false
+    }
+  }
+}

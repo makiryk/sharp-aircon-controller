@@ -14,11 +14,16 @@ from fastapi.staticfiles import StaticFiles
 
 from src.core.interface_service import InterfaceService, build_interface_controller, layout_path
 from src.core.scheduler import AutoAirconController
-from src.domain.aircon import AirconControlCommand
+from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
 
 STATIC = Path(__file__).parent / "static"
 logger = logging.getLogger(__name__)
+
+
+class TuneRequest(BaseModel):
+    room: Optional[str] = None
+    user_feedback: Optional[UserFeedback] = None
 
 
 class AIControlRequest(BaseModel):
@@ -92,8 +97,69 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
         return service.set_auto_control(body.enabled)
 
     @app.post("/api/ai/tune")
-    async def tune():
-        return await service.tune(force=True)
+    async def tune(body: Optional[TuneRequest] = None):
+        return await service.tune(force=True, user_feedback=body.user_feedback.model_dump(exclude_unset=True) if body and body.user_feedback is not None else None, room=body.room if body else None)
+
+    @app.post("/api/alexa/skill")
+    async def alexa_skill(body: dict):
+        def response(text, end=True):
+            return {"version": "1.0", "response": {
+                "outputSpeech": {"type": "PlainText", "text": text}, "shouldEndSession": end}}
+
+        request = body.get("request")
+        if not isinstance(request, dict):
+            return response("リクエストを確認できませんでした。")
+        kind = request.get("type")
+        if kind == "LaunchRequest":
+            return response("空間コンフォート、おうちAIです。温度の確認や、寒い・暑いなどの体感を伝えてください。", False)
+        if kind == "SessionEndedRequest":
+            return {"version": "1.0", "response": {}}
+        intent = request.get("intent") or {}
+        if not isinstance(intent, dict):
+            return response("操作を確認できませんでした。")
+        name = intent.get("name")
+        slots = intent.get("slots") or {}
+        def slot(key):
+            value = slots.get(key, {}) if isinstance(slots, dict) else {}
+            return value.get("value") if isinstance(value, dict) else None
+        try:
+            if name == "ComfortFeedbackIntent":
+                feelings = {"寒い": "cold", "暑い": "hot", "蒸し暑い": "humid", "じめじめする": "humid",
+                            "風が当たる": "breeze_annoying", "静かにして": "too_loud", "うるさい": "too_loud"}
+                feeling = feelings.get(slot("feeling"))
+                if not feeling:
+                    return response("寒い、暑い、蒸し暑い、風が当たる、静かにして、のいずれかを伝えてください。", False)
+                result = await service.tune(force=True, user_feedback=UserFeedback(feeling=feeling, room=slot("room")).model_dump())
+                return response(result["user_message"])
+            if name in ("HumidifierIntent", "PlasmaclusterIntent"):
+                action = {"つけて": "on", "オン": "on", "入れて": "on", "on": "on",
+                          "消して": "off", "オフ": "off", "止めて": "off", "off": "off"}.get(slot("action"))
+                if not action:
+                    return response("つけて、または消して、と伝えてください。", False)
+                field = "purifier_humidification" if name == "HumidifierIntent" else "plasmacluster"
+                await service.control(AirconControlCommand(**{field: action}), room=slot("room"))
+                label = "加湿" if name == "HumidifierIntent" else "プラズマクラスター"
+                return response(f"{slot('room') + 'の' if slot('room') else ''}{label}を{'オン' if action == 'on' else 'オフ'}にしました。")
+            if name == "StatusIntent":
+                snapshot = (await service.status())["snapshot"]
+                room = slot("room")
+                if room:
+                    from src.core.scheduler import select_room_snapshots
+                    async with service.controller._lock:
+                        snapshots = await service.controller.aggregator.collect_snapshots()
+                    snapshot = select_room_snapshots(snapshots, room)[0]
+                modes = {"cool": "冷房", "heat": "暖房", "dry": "除湿", "fan": "送風", "auto": "自動"}
+                units = [snapshot.aircon] if room else snapshot.aircons or [snapshot.aircon]
+                state = "、".join(f"{u.name or u.device_id or 'エアコン'}は" +
+                    (modes.get(u.operation_mode, u.operation_mode) if u.is_on else "停止中") +
+                    ("（前回取得した状態）" if u.stale else "") for u in units)
+                return response(f"{room + 'の' if room else ''}室温は{snapshot.human_zone_temp:.1f}度、湿度は{snapshot.human_zone_humidity:.0f}パーセントです。{state}です。")
+            if name in ("AMAZON.StopIntent", "AMAZON.CancelIntent"):
+                return response("空間コンフォートを終了します。")
+            return response("温度の確認や、寒い・暑いなどの体感、加湿やプラズマクラスターの操作を伝えてください。", False)
+        except (ValueError, RuntimeError, OSError) as exc:
+            logger.warning("Alexa操作失敗: %s", exc)
+            return response("操作できませんでした。機器の接続と対象の設定を確認してください。")
 
     return app
 

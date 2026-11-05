@@ -158,4 +158,4 @@ class ClimateAggregator:
             temp_min=min(s.temperature for s in sensors), temp_max=max(s.temperature for s in sensors),
             vertical_temp_diff=mean(ceiling) - mean(seating) if ceiling and seating else 0.0,
             human_zone_temp=temp, human_zone_humidity=humidity, human_zone_di=calculate_discomfort_index(temp, humidity),
-            aircons=aircons, zone=zone)
+            aircons=aircons, zone=zone, household=self.layout.household.model_copy(deep=True))

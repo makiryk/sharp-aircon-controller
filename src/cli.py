@@ -43,10 +43,18 @@ async def run(args):
     if args.command == "status":
         snapshot = await controller.aggregator.collect_snapshot()
         print(json.dumps(asdict(snapshot), default=str, ensure_ascii=False, indent=2))
+    elif args.command == "control":
+        from src.core.interface_service import InterfaceService
+        from src.domain.aircon import AirconControlCommand
+        result = await InterfaceService(controller).control(AirconControlCommand(
+            plasmacluster=args.plasmacluster, purifier_humidification=args.humidification,
+            purifier_mode=args.purifier_mode), args.device_id)
+        print(json.dumps(result, default=lambda o: o.model_dump(), ensure_ascii=False, indent=2))
     elif args.command == "daemon":
         await controller.start_loop(args.interval)
     else:
-        results = await controller.run_all(force=getattr(args, "force", False), dry_run=args.command == "eval")
+        results = await controller.run_all(force=getattr(args, "force", False), dry_run=args.command == "eval",
+            user_feedback={"feeling": {"breeze": "breeze_annoying", "quiet": "too_loud"}.get(getattr(args, "feeling", None), getattr(args, "feeling", None)), "comment": getattr(args, "comment", None), "room": getattr(args, "room", None)})
         print(json.dumps([{"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
                            **d.model_dump()} for s, d in results], ensure_ascii=False, indent=2))
 
@@ -59,6 +67,14 @@ def main(argv=None):
     sub.add_parser("eval", help="診断のみ（適用なし）")
     tune = sub.add_parser("tune", help="診断して適用")
     tune.add_argument("--force", action="store_true", help="インターバル制限を無視")
+    tune.add_argument("--feeling", choices=["hot", "cold", "humid", "breeze", "quiet"])
+    tune.add_argument("--comment")
+    tune.add_argument("--room", "--zone", help="対象の部屋・機器名・機器ID")
+    control = sub.add_parser("control", help="プラズマクラスター・加湿・空気清浄機モードを操作")
+    control.add_argument("--device-id")
+    control.add_argument("--plasmacluster", choices=["on", "off"])
+    control.add_argument("--humidification", choices=["on", "off"])
+    control.add_argument("--purifier-mode", choices=["auto", "sleep", "pollen", "quiet", "medium", "high", "effective"])
     daemon = sub.add_parser("daemon", help="自動運転を継続")
     daemon.add_argument("--interval", type=float, default=10, help="実行間隔（分）")
     args = parser.parse_args(argv)

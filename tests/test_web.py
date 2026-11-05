@@ -32,6 +32,18 @@ def test_static_and_initial_status(web):
     assert controller.last_snapshot is not None
 
 
+def test_tune_feedback_reaches_engine_and_device(web):
+    client, controller = web
+    controller.ai_engine.evaluate_climate = AsyncMock(wraps=controller.ai_engine.evaluate_climate)
+    feedback = {"feeling": "cold", "comment": "寒い"}
+    response = client.post("/api/ai/tune", json={"user_feedback": feedback})
+    assert response.status_code == 200
+    assert controller.ai_engine.evaluate_climate.call_args.kwargs["user_preference"] == feedback
+    assert "ユーザーフィードバック" in response.json()["reasoning"]
+    current = controller.ai_engine.evaluate_climate.call_args.args[0].aircon.target_temperature
+    assert controller.echonet_client.set_aircon_state.call_args.kwargs["temp"] == current + 1
+
+
 def test_layout_round_trip_and_aggregator_update(web):
     client, controller = web
     layout = client.get("/api/layout").json()
@@ -221,3 +233,173 @@ def test_ai_control_available_when_devices_are_offline(web):
     assert client.get("/api/status").status_code == 503
     assert client.post("/api/ai/control", json={"enabled": False}).status_code == 200
     assert client.get("/api/ai/control").json() == {"enabled": False}
+
+
+@pytest.mark.parametrize("feedback", [
+    {"feeling": "invalid"}, {"feeling": 1}, {"comment": 1},
+    {"comment": "x" * 201}, {"extra": True}, [], "cold",
+])
+def test_invalid_feedback_never_reaches_control(web, feedback):
+    client, controller = web
+    controller.run_all = AsyncMock()
+    assert client.post("/api/ai/tune", json={"user_feedback": feedback}).status_code == 422
+    controller.run_all.assert_not_awaited()
+    controller.echonet_client.set_aircon_state.assert_not_called()
+
+
+@pytest.mark.parametrize("feeling", ["clear", "cold", "hot", "humid", "breeze_annoying", "too_loud", "breeze", "quiet", None])
+def test_feedback_allowed_values_and_comment_boundary(web, feeling):
+    client, _ = web
+    assert client.post("/api/ai/tune", json={"user_feedback": {
+        "feeling": feeling, "comment": "x" * 200}}).status_code == 200
+
+
+def alexa(client, kind="IntentRequest", name=None, **slots):
+    return client.post("/api/alexa/skill", json={"version": "1.0", "request": {
+        "type": kind, "intent": {"name": name, "slots": {k: {"value": v} for k, v in slots.items()}}}})
+
+
+def test_alexa_launch_status_and_session(web):
+    client, _ = web
+    assert "空間コンフォート" in alexa(client, "LaunchRequest").json()["response"]["outputSpeech"]["text"]
+    result = alexa(client, name="StatusIntent").json()
+    assert result["version"] == "1.0"
+    assert "湿度" in result["response"]["outputSpeech"]["text"]
+    assert alexa(client, "SessionEndedRequest").json()["response"] == {}
+
+
+@pytest.mark.parametrize("feeling,mapped", [("寒い", "cold"), ("暑い", "hot"), ("蒸し暑い", "humid"),
+    ("風が当たる", "breeze_annoying"), ("静かにして", "too_loud")])
+def test_alexa_feedback(web, feeling, mapped):
+    client, controller = web
+    controller.run_all = AsyncMock(wraps=controller.run_all)
+    result = alexa(client, name="ComfortFeedbackIntent", feeling=feeling)
+    assert result.status_code == 200
+    assert controller.run_all.call_args.kwargs["user_feedback"]["feeling"] == mapped
+    assert controller.run_all.call_args.kwargs["force"] is True
+    assert result.json()["response"]["outputSpeech"]["text"]
+
+
+@pytest.mark.parametrize("intent,field", [("HumidifierIntent", "humidification"), ("PlasmaclusterIntent", "plasmacluster")])
+@pytest.mark.parametrize("action,value", [("つけて", "on"), ("消して", "off")])
+def test_alexa_controls(web, intent, field, action, value):
+    client, controller = web
+    result = alexa(client, name=intent, action=action)
+    assert result.status_code == 200
+    mock = controller.echonet_client.set_air_purifier_state if field == "humidification" else controller.echonet_client.set_aircon_state
+    assert mock.call_args.kwargs[field] == value
+    assert result.json()["response"]["shouldEndSession"] is True
+
+
+def test_alexa_invalid_action_and_failure(web):
+    client, controller = web
+    assert alexa(client, name="HumidifierIntent", action="invalid").json()["response"]["shouldEndSession"] is False
+    controller.echonet_client.set_air_purifier_state.assert_not_called()
+    controller.echonet_client.set_aircon_state.return_value = False
+    assert "操作できません" in alexa(client, name="PlasmaclusterIntent", action="つけて").json()["response"]["outputSpeech"]["text"]
+
+
+@pytest.mark.parametrize("command", [{"plasmacluster": "invalid"}, {"purifier_humidification": "invalid"}, {"purifier_mode": "invalid"}])
+def test_invalid_new_controls_never_write(web, command):
+    client, controller = web
+    assert client.post("/api/aircon/control", json=command).status_code == 422
+    controller.echonet_client.set_aircon_state.assert_not_called()
+    controller.echonet_client.set_air_purifier_state.assert_not_called()
+
+
+def test_new_scheduler_commands(web):
+    client, controller = web
+    from src.domain.aircon import AIControlDecision, AirconControlCommand
+    controller.ai_engine.evaluate_climate = AsyncMock(return_value=AIControlDecision(should_change=True,
+        commands=AirconControlCommand(plasmacluster="on", purifier_humidification="on", purifier_mode="effective"),
+        reasoning="test", user_message_ja="適用"))
+    assert client.post("/api/ai/tune").status_code == 200
+    assert controller.echonet_client.set_aircon_state.call_args.kwargs["plasmacluster"] == "on"
+    assert controller.echonet_client.set_air_purifier_state.call_args.kwargs["mode"] == "effective"
+    assert controller.echonet_client.set_air_purifier_state.call_args.kwargs["humidification"] == "on"
+
+
+@pytest.mark.parametrize("entry", ["web", "alexa"])
+def test_room_feedback_targets_only_bedroom(web, entry):
+    from tests.test_multi_aircon import two_unit_controller
+    from tests.test_safety_guard import decision
+    client, ctl = web
+    two = two_unit_controller()
+    snapshots = two.aggregator.collect_snapshots.return_value
+    for i, zone in enumerate(("living", "bedroom")):
+        snapshots[i].zone = zone
+        two.aggregator.layout.devices[i].zone = zone
+    ctl.aggregator = two.aggregator
+    ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=lambda *a, **kw: decision(air_volume="low"))
+    if entry == "web":
+        response = client.post("/api/ai/tune", json={"room": "寝室", "user_feedback": {"feeling": "cold"}})
+        assert "寝室" in response.json()["user_message"]
+        assert [u["device_id"] for u in response.json()["units"]] == ["ac_b"]
+    else:
+        response = alexa(client, name="ComfortFeedbackIntent", room="寝室", feeling="寒い")
+        assert "寝室" in response.json()["response"]["outputSpeech"]["text"]
+    assert response.status_code == 200
+    assert ctl.echonet_client.set_aircon_state.call_count == 1
+    assert ctl.echonet_client.set_aircon_state.call_args.args[0] == "10.9.0.4"
+
+
+def test_unknown_room_feedback_never_writes(web):
+    client, ctl = web
+    response = client.post("/api/ai/tune", json={"room": "存在しない部屋"})
+    assert response.status_code == 422
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    ctl.echonet_client.set_air_purifier_state.assert_not_called()
+
+
+def test_alexa_room_status_and_plasmacluster(web):
+    from tests.test_multi_aircon import two_unit_controller
+    client, ctl = web
+    two = two_unit_controller()
+    snapshots = two.aggregator.collect_snapshots.return_value
+    for i, zone in enumerate(("living", "bedroom")):
+        snapshots[i].zone = zone
+        two.aggregator.layout.devices[i].zone = zone
+    snapshots[1].human_zone_temp = 28
+    snapshots[1].human_zone_humidity = 61
+    ctl.aggregator = two.aggregator
+    text = alexa(client, name="StatusIntent", room="寝室").json()["response"]["outputSpeech"]["text"]
+    assert "寝室の室温は28.0度" in text
+    assert "61パーセント" in text
+    text = alexa(client, name="PlasmaclusterIntent", room="寝室", action="つけて").json()["response"]["outputSpeech"]["text"]
+    assert "寝室のプラズマクラスター" in text
+    assert ctl.echonet_client.set_aircon_state.call_args.args[0] == "10.9.0.4"
+
+
+def test_alexa_humidifier_unknown_room_never_writes(web):
+    client, ctl = web
+    text = alexa(client, name="HumidifierIntent", room="存在しない部屋", action="つけて").json()["response"]["outputSpeech"]["text"]
+    assert "操作できません" in text
+    ctl.echonet_client.set_air_purifier_state.assert_not_called()
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_alexa_humidifier_only_writes_selected_room(web, available):
+    from tests.test_multi_aircon import two_unit_controller
+    from src.domain.layout import DeviceItem
+    from src.domain.climate import AirPurifierState
+    client, ctl = web
+    two = two_unit_controller()
+    snapshots = two.aggregator.collect_snapshots.return_value
+    for i, zone in enumerate(("living", "bedroom")):
+        two.aggregator.layout.devices[i].zone = snapshots[i].zone = zone
+        two.aggregator.layout.devices.append(DeviceItem(id=f"purifier_{zone}", name=zone,
+            type="sharp_air_purifier", zone=zone, x=0, y=0, ip_address=f"10.9.0.{10+i}"))
+        snapshots[i].air_purifier = AirPurifierState(is_on=True, air_volume="auto",
+            temperature=25, humidity=50, ip_address=f"10.9.0.{10+i}")
+    if not available:
+        snapshots[1].air_purifier = None
+    ctl.aggregator = two.aggregator
+    text = alexa(client, name="HumidifierIntent", room="寝室", action="つけて").json()["response"]["outputSpeech"]["text"]
+    if available:
+        assert "寝室の加湿をオン" in text
+        ctl.echonet_client.set_air_purifier_state.assert_called_once_with(
+            "10.9.0.11", volume=None, humidification="on")
+    else:
+        assert "操作できません" in text
+        ctl.echonet_client.set_air_purifier_state.assert_not_called()
+    ctl.echonet_client.set_aircon_state.assert_not_called()

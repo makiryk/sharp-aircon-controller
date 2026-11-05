@@ -290,7 +290,10 @@ document.addEventListener('keydown',e=>{
   }
 });
 $('selection').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT'&&e.target.type!=='checkbox'){e.preventDefault();$('apply-item').click();}});
-$('save').onclick=()=>busy($('save'),async()=>{const data=await api('/api/layout',layout);layout=data;selected=null;$('selection').hidden=true;dirty=false;$('save').textContent='レイアウト保存';$('room-title').textContent=layout.room.name;heatDirty=true;notice('レイアウトを保存しました');await poll();});
+function loadHousehold(){const h=layout.household||{};for(const [key,id] of [['has_baby','has-baby'],['has_pets','has-pets'],['has_elderly','has-elderly']])$(id).checked=!!h[key];$('household-notes').value=h.notes||'';}
+function readHousehold(){return {has_baby:$('has-baby').checked,has_pets:$('has-pets').checked,has_elderly:$('has-elderly').checked,notes:$('household-notes').value.trim()||null};}
+for(const id of ['has-baby','has-pets','has-elderly','household-notes'])$(id).addEventListener('input',()=>{if(layout){layout.household=readHousehold();markDirty();}});
+$('save').onclick=()=>busy($('save'),async()=>{const data=await api('/api/layout',layout);layout=data;loadHousehold();feedbackRoomPicker();selected=null;$('selection').hidden=true;dirty=false;$('save').textContent='レイアウト保存';$('room-title').textContent=layout.room.name;heatDirty=true;notice('レイアウトを保存しました');await poll();});
 // 複数台のエアコン: snapshot.aircons を選択肢にし、表示と手動操作の対象を切り替える
 const aircons=()=>snapshot?.aircons?.length?snapshot.aircons:(snapshot?.aircon?[snapshot.aircon]:[]);
 // 構成台数（レイアウト）で複数台かを判断する。応答した台数で判断すると、1台が欠けたときに取り違える
@@ -323,7 +326,8 @@ $('auto-control').onchange=async()=>{
 };
 async function pollAutoControl(){const revision=autoControlRevision;try{const result=await api('/api/ai/control');if(!autoControlPending&&revision===autoControlRevision)syncAutoControl(result.enabled);}catch{}}
 function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=true;const s=snapshot,a=airconPicker();syncControlForm(a,$('aircon-select')?.value||'');$('human-temp').textContent=fmt(s.human_zone_temp);$('human-humidity').textContent=`${fmt(s.human_zone_humidity)}%`;$('stratification').textContent=`${fmt(s.vertical_temp_diff)}℃`;$('di').textContent=fmt(s.human_zone_di);$('power').textContent=a.stale?'OFF (未接続)':(a.is_on?'ON':'OFF');
-  const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['状態',a.stale?'未接続 (オフライン)':'通信正常'],['モード',modes[a.operation_mode]||a.operation_mode],['設定温度',a.target_temperature!=null?`${fmt(a.target_temperature)}℃`:'--'],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
+  $('purifier-humidity-state').textContent='加湿状態: '+(s.air_purifier?.stale?'未接続':s.air_purifier?.humidifying==null?'不明':s.air_purifier.humidifying?'ON':'OFF');
+  const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['プラズマクラスター',a.plasmacluster==null?'不明':a.plasmacluster?'ON':'OFF'],['状態',a.stale?'未接続 (オフライン)':'通信正常'],['モード',modes[a.operation_mode]||a.operation_mode],['設定温度',a.target_temperature!=null?`${fmt(a.target_temperature)}℃`:'--'],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
   // 複数台では選択中の機器の判断だけを出す（他の機器の判断を取り違えない）。単一台は従来どおり。
   const multi=configuredAircons()>1,dec=multi?data.decisions?.[a?.device_id]:(data.decision||(a&&data.decisions?.[a.device_id]));
   if(dec){$('ai-message').textContent=dec.user_message_ja;$('ai-reasoning').textContent=dec.reasoning;}
@@ -331,7 +335,10 @@ function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=tru
   $('sensor-list').replaceChildren();for(const sensor of s.sensors){const div=document.createElement('div'),name=document.createElement('strong'),value=document.createElement('span');div.className='sensor';name.textContent=sensor.name;value.textContent=`${fmt(sensor.temperature)}℃ · ${fmt(sensor.humidity)}% · DI ${fmt(sensor.heat_index)}`;div.append(name,value);$('sensor-list').append(div);}$('updated').textContent=`測定 ${new Date(s.timestamp).toLocaleTimeString('ja-JP')}`;
 }
 async function poll(){const revision=autoControlRevision;await pollAutoControl();try{const data=await api('/api/status');if(!autoControlPending&&revision===autoControlRevision)syncAutoControl(data.auto_control_enabled);updateStatus(data);$('connection').textContent='● リアルタイム監視中';}catch(e){$('connection').textContent='接続エラー • 再試行中';$('updated').textContent='表示値は最終取得時点の値です';}}
-$('tune').onclick=()=>busy($('tune'),async()=>{const result=await api('/api/ai/tune',{});notice(result.executed?'AI診断と制御を実行しました':'AI診断完了：設定を維持します');await poll();});
+$('tune').onclick=()=>busy($('tune'),async()=>{const feeling=document.querySelector('input[name=feeling]:checked')?.value;const result=await api('/api/ai/tune',{room:$('feedback-room').value||null,user_feedback:{feeling:feeling==='clear'?null:feeling,comment:$('feedback-comment').value.trim()||null}});document.querySelector('input[name=feeling][value=clear]').checked=true;$('feedback-comment').value='';notice(result.executed?'AI診断と制御を実行しました':'AI診断完了：設定を維持します');await poll();});
+async function featureControl(button,feature,value){await busy(button,async()=>{const id=feature==='plasmacluster'?$('aircon-select')?.value:null;await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),{[feature]:value});notice('設定を反映しました');await poll();});}
+document.querySelectorAll('[data-feature]').forEach(button=>button.onclick=()=>featureControl(button,button.dataset.feature,button.dataset.value));
+$('apply-purifier-mode').onclick=e=>featureControl(e.currentTarget,'purifier_mode',$('purifier-mode').value);
 $('control-form').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const values=Object.fromEntries(new FormData(e.target));values.target_temperature=Number(values.target_temperature);const id=$('aircon-select')?.value;await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),values);notice('設定を反映しました');await poll();});};
 // ================= 3D 空間ビュー（Three.js r128 + OrbitControls） =================
 // 座標: レイアウトの (x, y, 高さ z) → Three.js の (x, z, y)。ライブラリは 3D を初めて開いたときだけ CDN から読み込む
@@ -464,7 +471,8 @@ for(const b of document.querySelectorAll('.view-switch button'))b.addEventListen
 $('reset-camera').onclick=resetCamera;
 new ResizeObserver(resize).observe(canvas);
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
-async function start(){try{layout=await api('/api/layout');$('room-title').textContent=layout.room.name;$('room-width').value=floorOf().width_meters;$('room-depth').value=floorOf().depth_meters;document.querySelector('.section-heading .pill').textContent=`${floorOf().grid_size} m グリッド`;resize();await poll();}catch(e){notice(e.message,true);}finally{setTimeout(pollLoop,3000);}}
+function feedbackRoomPicker(){const select=$('feedback-room'),value=select.value;select.replaceChildren(new Option('すべての部屋',''));const zones=new Set((layout.devices||[]).map(d=>d.zone).filter(Boolean));for(const zone of zones){const room=(layout.rooms||[]).find(r=>r.zone===zone);select.add(new Option(room?.name||({living:'リビング',bedroom:'寝室'}[zone])||zone,zone));}for(const d of layout.devices.filter(d=>d.type==='sharp_aircon'))select.add(new Option(d.name||d.id,d.id));select.value=value;}
+async function start(){try{layout=await api('/api/layout');loadHousehold();feedbackRoomPicker();$('room-title').textContent=layout.room.name;$('room-width').value=floorOf().width_meters;$('room-depth').value=floorOf().depth_meters;document.querySelector('.section-heading .pill').textContent=`${floorOf().grid_size} m グリッド`;resize();await poll();}catch(e){notice(e.message,true);}finally{setTimeout(pollLoop,3000);}}
 async function pollLoop(){await poll();setTimeout(pollLoop,3000);}
 requestAnimationFrame(render);start();
 {let saved='2d';try{saved=localStorage.getItem('floorView')||'2d';}catch{}if(saved!=='2d')setView(saved);}

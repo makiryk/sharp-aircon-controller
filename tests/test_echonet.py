@@ -10,6 +10,41 @@ def test_packet_bytes():
     assert decode_packet(packet)["properties"] == {0x80: b""}
 
 
+@pytest.mark.parametrize("length", [0, 1, 4, 5, 28, 29])
+def test_purifier_f1_partial_payload(length):
+    data = bytearray(29)
+    data[1], data[3], data[4], data[28] = 1, 251, 65, 23
+    client = EchonetClient()
+    client._request = MagicMock(return_value={0x80: b"0", 0xA0: b"A", 0xF1: bytes(data[:length])})
+    state = client.get_air_purifier_state("192.0.2.1")
+    assert state.illuminance == ("dark" if length >= 29 else None)
+    assert state.temperature == (-5 if length >= 29 else None)
+    assert state.humidity == (65 if length >= 29 else None)
+    assert state.pm25 == (23 if length >= 29 else None)
+    assert 0xF1 in client._request.call_args.args[3]
+
+
+def test_purifier_f1_standard_priority_and_invalid_humidity():
+    client = EchonetClient()
+    data = bytearray(29)
+    data[1], data[3], data[4] = 2, 20, 255
+    properties = {0x80: b"0", 0xA0: b"A", 0xBB: b"\x19", 0xBA: b"\x32", 0xF1: bytes(data)}
+    client._request = MagicMock(return_value=properties)
+    state = client.get_air_purifier_state("192.0.2.1")
+    assert (state.temperature, state.humidity, state.illuminance) == (25, 50, None)
+    properties[0xBA] = b""
+    assert client.get_air_purifier_state("192.0.2.1").humidity is None
+
+
+@pytest.mark.parametrize("error", [ValueError("unsupported")])
+def test_purifier_f1_unsupported_fallback(error):
+    client = EchonetClient()
+    client._request = MagicMock(side_effect=[error, {0x80: b"0", 0xA0: b"A"}])
+    state = client.get_air_purifier_state("192.0.2.1")
+    assert state.is_on and state.pm25 is None
+    assert 0xF1 not in client._request.call_args.args[3]
+
+
 @pytest.mark.parametrize("packet", [b"", bytes.fromhex("1081000105ff0101300172018002ff"), bytes.fromhex("1081000105ff01013001720180"), bytes.fromhex("1081000105ff01013001720000")])
 def test_invalid_packets(packet):
     with pytest.raises(ValueError):
@@ -26,7 +61,8 @@ def udp_socket(responses):
 def test_get_aircon_and_ignore_unrelated():
     properties = {0x80: b"0", 0xB0: b"B", 0xB3: b"\x19", 0xA0: b"A", 0xA4: b"B", 0xBB: b"\x1b", 0xBE: b"\xfb"}
     response = encode_packet(1, SEOJ, 0x72, properties, seoj=AIRCON)
-    sock = udp_socket([(b"bad", ("192.0.2.1", 3610)), (response, ("192.0.2.1", 3610))])
+    sock = udp_socket([(b"bad", ("192.0.2.1", 3610)), (response, ("192.0.2.1", 3610)),
+        (encode_packet(2, SEOJ, 0x72, {0xCF: b"A"}, seoj=AIRCON), ("192.0.2.1", 3610))])
     with patch("socket.socket", return_value=sock):
         state = EchonetClient().get_aircon_state("192.0.2.1")
     assert state.operation_mode == "cool"
@@ -72,7 +108,7 @@ def test_rejected_response():
 def test_purifier_response(humidity, temperature, expected_humidity, expected_temp):
     from src.adapters.echonet.client import AIR_PURIFIER
     packet = encode_packet(1, SEOJ, 0x72, {0x80: b"0", 0xA0: b"A", 0xBA: bytes([humidity]),
-        0xBB: bytes([temperature]), 0xC1: b"A"}, seoj=AIR_PURIFIER)
+        0xBB: bytes([temperature]), 0xC1: b"A", 0xF1: b"", 0xF3: b""}, seoj=AIR_PURIFIER)
     with patch("socket.socket", return_value=udp_socket([(packet, ("192.0.2.1", 3610))])):
         state = EchonetClient().get_air_purifier_state("192.0.2.1")
     assert state.humidity == expected_humidity
@@ -93,11 +129,12 @@ def test_get_sna_from_real_sharp_units():
     from src.adapters.echonet.client import AIR_PURIFIER
     aircon = encode_packet(1, SEOJ, 0x52, {0x80: b"\x30", 0xB0: b"\x41", 0xB3: b"\xfd", 0xA0: b"\x41",
                                            0xA4: b"", 0xBB: b"\x1a", 0xBE: b"\x12"}, seoj=AIRCON)
-    with patch("socket.socket", return_value=udp_socket([(aircon, ("192.0.2.1", 3610))])):
+    with patch("socket.socket", return_value=udp_socket([(aircon, ("192.0.2.1", 3610)),
+        (encode_packet(2, SEOJ, 0x52, {0xCF: b""}, seoj=AIRCON), ("192.0.2.1", 3610))])):
         state = EchonetClient().get_aircon_state("192.0.2.1")
     assert (state.operation_mode, state.target_temperature, state.air_direction) == ("auto", None, None)
     assert (state.internal_temperature, state.outdoor_temperature) == (26, 18)
-    purifier = encode_packet(2, SEOJ, 0x52, {0x80: b"\x30", 0xA0: b"\x41", 0xBA: b"", 0xBB: b"", 0xC1: b""},
+    purifier = encode_packet(2, SEOJ, 0x52, {0x80: b"\x30", 0xA0: b"\x41", 0xBA: b"", 0xBB: b"", 0xC1: b"", 0xF1: b"", 0xF3: b""},
                              seoj=AIR_PURIFIER)
     client = EchonetClient()
     client._tid = 1
@@ -157,3 +194,107 @@ def test_incomplete_ack():
     packet = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
     with patch("socket.socket", return_value=udp_socket([(packet, ("192.0.2.1", 3610))])), pytest.raises(ValueError):
         EchonetClient().set_aircon_state("192.0.2.1", power="on", temp=25)
+
+
+@pytest.mark.parametrize("length", [0, 1, 4, 5, 28, 29, 40])
+def test_purifier_vendor_payload_minimum_length(length):
+    data = bytearray(length)
+    for offset, value in ((1, 1), (3, 24), (4, 55), (28, 255)):
+        if offset < length:
+            data[offset] = value
+    client = EchonetClient()
+    with patch.object(client, "_request", return_value={0x80: b"0", 0xA0: b"A", 0xF1: bytes(data)}):
+        state = client.get_air_purifier_state("192.0.2.1")
+    readings = state.temperature, state.humidity, state.illuminance, state.pm25
+    assert readings == ((24, 55, "dark", 255) if length >= 29 else (None, None, None, None))
+
+
+@pytest.mark.parametrize("temp,expected", [(128, None), (129, -127), (125, 125), (126, None), (127, None)])
+def test_purifier_vendor_temperature_range(temp, expected):
+    data = bytearray(29)
+    data[3], data[4] = temp, 101
+    client = EchonetClient()
+    with patch.object(client, "_request", return_value={0x80: b"0", 0xA0: b"A", 0xF1: bytes(data)}):
+        state = client.get_air_purifier_state("192.0.2.1")
+    assert state.temperature == expected
+    assert state.humidity is None
+
+
+def test_purifier_standard_values_take_precedence_over_vendor_data():
+    client = EchonetClient()
+    with patch.object(client, "_request", return_value={
+        0x80: b"0", 0xA0: b"A", 0xBB: bytes([25]), 0xBA: bytes([60]), 0xF1: bytes(29)}):
+        state = client.get_air_purifier_state("192.0.2.1")
+    assert (state.temperature, state.humidity) == (25, 60)
+
+
+@pytest.mark.parametrize("error", [ValueError("unsupported"), OSError("offline"), TimeoutError("timeout")])
+def test_purifier_vendor_fallback_only_for_value_error(error):
+    client = EchonetClient()
+    with patch.object(client, "_request", side_effect=[error, {0x80: b"0", 0xA0: b"A"}]) as request:
+        if isinstance(error, ValueError):
+            state = client.get_air_purifier_state("192.0.2.1")
+            assert state.temperature is None
+            assert request.call_count == 2
+            assert 0xF1 not in request.call_args.args[3]
+        else:
+            with pytest.raises(type(error)) as caught:
+                client.get_air_purifier_state("192.0.2.1")
+            assert caught.value is error
+            assert request.call_count == 1
+        assert 0xF1 in request.call_args_list[0].args[3]
+
+
+@pytest.mark.parametrize("raw,expected", [(b"A", True), (b"B", False), (b"", None), (b"x", None)])
+def test_plasmacluster_read(raw, expected):
+    client = EchonetClient()
+    client._request = MagicMock(side_effect=[{0x80: b"0", 0xB0: b"B", 0xB3: b"\x19",
+        0xA0: b"A", 0xBB: b"\x1b"}, {0xCF: raw}])
+    assert client.get_aircon_state("192.0.2.1").plasmacluster is expected
+    assert client._request.call_args.args[3] == {0xCF: b""}
+
+
+@pytest.mark.parametrize("action,raw", [("on", b"A"), ("off", b"B")])
+def test_plasmacluster_write(action, raw):
+    client = EchonetClient()
+    client._request = MagicMock(return_value={0xCF: b""})
+    assert client.set_aircon_state("192.0.2.1", plasmacluster=action)
+    assert client._request.call_args.args[2:] == (0x61, {0xCF: raw})
+
+
+@pytest.mark.parametrize("mode,code", [("auto", "10"), ("sleep", "11"), ("pollen", "13"),
+    ("quiet", "14"), ("medium", "15"), ("high", "16"), ("effective", "40")])
+def test_purifier_modes(mode, code):
+    client = EchonetClient()
+    client._request = MagicMock(return_value={0xF3: b""})
+    assert client.set_air_purifier_state("192.0.2.1", mode=mode)
+    assert client._request.call_args.args[2:] == (0x61, {0xF3: bytes.fromhex("01010000" + code + "00" * 22)})
+
+
+@pytest.mark.parametrize("action", ["on", "off"])
+def test_humidification_write_and_read(action):
+    client = EchonetClient()
+    payload = bytes.fromhex("000900000000000000000000000000" + ("FF" if action == "on" else "00") + "0000000000000000000000")
+    client._request = MagicMock(return_value={0xF3: b""})
+    assert client.set_air_purifier_state("192.0.2.1", humidification=action)
+    assert client._request.call_args.args[2:] == (0x61, {0xF3: payload})
+    client._request.return_value = {0x80: b"0", 0xA0: b"A", 0xF3: payload}
+    assert client.get_air_purifier_state("192.0.2.1").humidifying is (action == "on")
+
+
+def test_purifier_all_settings_validate_before_write():
+    client = EchonetClient()
+    client._request = MagicMock()
+    with pytest.raises(ValueError):
+        client.set_air_purifier_state("192.0.2.1", volume="auto", humidification="on", mode="invalid")
+    client._request.assert_not_called()
+    client._request.return_value = {0xF3: b""}
+    assert client.set_air_purifier_state("192.0.2.1", humidification="on", mode="effective")
+    assert client._request.call_count == 2
+
+
+def test_plasmacluster_optional_timeout():
+    client = EchonetClient()
+    client._request = MagicMock(side_effect=[{0x80: b"0", 0xB0: b"B", 0xB3: b"\x19",
+        0xA0: b"A", 0xBB: b"\x1b"}, TimeoutError()])
+    assert client.get_aircon_state("192.0.2.1").plasmacluster is None
