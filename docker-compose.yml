@@ -21,5 +21,7 @@ services:
     volumes:
       # マップ配置データ（layout.json）をホスト側で永続化
       - ./data:/app/data
+      # Web静的ファイルのバインド
+      - ./src/web/static:/app/src/web/static:ro
       # .env ファイルのバインド
       - ./.env:/app/.env:ro

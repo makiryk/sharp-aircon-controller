@@ -11,15 +11,15 @@
   <div class="legend"><span>低温 22℃</span><i></i><span>28℃ 高温</span></div>
   <p class="hint" id="view-hint">家具・機器をドラッグして移動。タップすると詳細を編集できます。色はセンサー実測値からの推定です。</p>
   <fieldset class="household-settings editor">
-    <legend>?????AI?????</legend>
+    <legend>家族構成（AI配慮設定）</legend>
     <div class="household-options">
-      <label><input id="has-baby" type="checkbox"> ?? ???????????</label>
-      <label><input id="has-pets" type="checkbox"> ?? ??????</label>
-      <label><input id="has-elderly" type="checkbox"> ?? ??????</label>
+      <label><input id="has-baby" type="checkbox"> 👶 乳幼児・赤ちゃんがいる</label>
+      <label><input id="has-pets" type="checkbox"> 🐾 ペットがいる</label>
+      <label><input id="has-elderly" type="checkbox"> 👵 高齢者がいる</label>
     </div>
-    <label for="household-notes">????</label>
-    <textarea id="household-notes" rows="3" placeholder="???????????"></textarea>
-    <small class="muted">???????????????????????</small>
+    <label for="household-notes">家族構成メモ</label>
+    <textarea id="household-notes" rows="3" placeholder="例: 犬が床面で寝ている、赤ちゃんのお昼寝時は静音優先、など"></textarea>
+    <small class="muted">AI診断時に直撃風の禁止や床面温度・湿度管理へ優先的に配慮します。</small>
   </fieldset>
   <details class="editor" open><summary>間取り・配置を編集</summary>
     <div class="fields"><label>幅 (m)<input id="room-width" type="number" min="1" max="50" step="0.1"></label><label>奥行 (m)<input id="room-depth" type="number" min="1" max="50" step="0.1"></label><button id="resize-room">部屋サイズ更新</button></div>
