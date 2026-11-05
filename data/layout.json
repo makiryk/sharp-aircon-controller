@@ -1,50 +1,24 @@
 {
-  "household": {"has_baby": false, "has_pets": false, "has_elderly": false, "notes": null},
+  "household": {
+    "has_baby": false,
+    "has_pets": false,
+    "has_elderly": false,
+    "notes": null
+  },
   "room": {
-    "name": "リビング・ダイニング",
-    "width_meters": 6.0,
-    "depth_meters": 4.5,
+    "name": "リビング（左）・寝室（右）",
+    "width_meters": 10.0,
+    "depth_meters": 5.0,
     "grid_size": 0.5
   },
-  "furniture": [
-    {
-      "id": "sofa_main",
-      "type": "sofa",
-      "name": "メインソファ",
-      "x": 3.0,
-      "y": 2.5,
-      "width": 2.0,
-      "depth": 0.9,
-      "is_human_presence_zone": true
-    },
-    {
-      "id": "dining_table",
-      "type": "table",
-      "name": "ダイニングテーブル",
-      "x": 4.5,
-      "y": 1.2,
-      "width": 1.4,
-      "depth": 0.8,
-      "is_human_presence_zone": false
-    },
-    {
-      "id": "window_south",
-      "type": "window",
-      "name": "南側大窓",
-      "x": 5.9,
-      "y": 1.5,
-      "width": 0.2,
-      "depth": 2.5,
-      "has_solar_radiation": true
-    }
-  ],
+  "furniture": [],
   "devices": [
     {
-      "id": "sharp_aircon_living",
+      "id": "aircon_living",
       "type": "sharp_aircon",
-      "name": "SHARPエアコン（リビング）",
+      "name": "リビングのエアコン（AC-R56ATC）",
       "x": 0.2,
-      "y": 2.0,
+      "y": 2.5,
       "height_level": "ceiling",
       "height_meters": 2.3,
       "blow_direction_deg": 90,
@@ -52,20 +26,20 @@
       "zone": "living"
     },
     {
-      "id": "sharp_air_purifier_living",
+      "id": "purifier_living",
       "type": "sharp_air_purifier",
-      "name": "SHARP空気清浄機",
-      "x": 0.5,
-      "y": 4.0,
+      "name": "空気清浄機",
+      "x": 1.0,
+      "y": 4.5,
       "height_level": "floor",
       "height_meters": 0.2,
       "ip_address": "192.168.100.107",
       "zone": "living"
     },
     {
-      "id": "switchbot_meter_sofa",
+      "id": "hub_living",
       "type": "switchbot_meter",
-      "name": "SwitchBot温湿度計（リビング Hub 2）",
+      "name": "リビングのハブ（Hub 2）",
       "x": 3.0,
       "y": 2.5,
       "height_level": "seating",
@@ -73,6 +47,30 @@
       "is_primary_human_point": true,
       "device_id": "C00000000002",
       "zone": "living"
+    },
+    {
+      "id": "aircon_bedroom",
+      "type": "sharp_aircon",
+      "name": "寝室のエアコン（AC-R22AW）",
+      "x": 9.8,
+      "y": 2.5,
+      "height_level": "ceiling",
+      "height_meters": 2.3,
+      "blow_direction_deg": 270,
+      "ip_address": "192.168.100.104",
+      "zone": "bedroom"
+    },
+    {
+      "id": "hub_bedroom",
+      "type": "switchbot_meter",
+      "name": "寝室のハブ（Hub 2）",
+      "x": 7.5,
+      "y": 2.5,
+      "height_level": "seating",
+      "height_meters": 0.8,
+      "is_primary_human_point": true,
+      "device_id": "D00000000001",
+      "zone": "bedroom"
     }
   ]
 }
