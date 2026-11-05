@@ -1,0 +1,175 @@
+"""郵便番号 → 現在地（HeartRails Geo / zipcloud）と、現在の天気（Open-Meteo）。いずれもキー不要・無料。
+
+同期 API。呼び出し側（aggregator / web）は asyncio.to_thread で呼ぶ。失敗時は例外を出さず None を返す。
+"""
+import logging
+import math
+import re
+import time
+from typing import Optional
+
+import httpx
+
+from src.domain.climate import OutdoorWeather
+
+logger = logging.getLogger(__name__)
+
+HEARTRAILS_URL = "https://geoapi.heartrails.com/api/json"
+ZIPCLOUD_URL = "https://zipcloud.ibsnet.co.jp/api/search"
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+WEATHER_TTL_SECONDS = 15 * 60
+MAX_STALE_SECONDS = 30 * 60  # 一時的な失敗では、直前の値をここまで使い続ける
+FAILURE_TTL_SECONDS = 60     # 失敗後はこの間再試行しない（毎秒のアクセスを防ぐ）
+TIMEOUT_SECONDS = 5.0
+
+# WMO weather code → 日本語名
+WEATHER_NAMES = {
+    0: "快晴", 1: "晴れ", 2: "一部曇り", 3: "曇り", 45: "霧", 48: "霧氷",
+    51: "弱い霧雨", 53: "霧雨", 55: "強い霧雨", 56: "着氷性の霧雨", 57: "強い着氷性の霧雨",
+    61: "弱い雨", 63: "雨", 65: "強い雨", 66: "着氷性の雨", 67: "強い着氷性の雨",
+    71: "弱い雪", 73: "雪", 75: "強い雪", 77: "雪の粒",
+    80: "弱いにわか雨", 81: "にわか雨", 82: "激しいにわか雨", 85: "弱いにわか雪", 86: "強いにわか雪",
+    95: "雷雨", 96: "雷雨（雹）", 99: "激しい雷雨（雹）",
+}
+
+# (lat, lon) -> (取得時刻 monotonic, OutdoorWeather or None, 次に再試行してよい時刻 monotonic)
+_weather_cache: dict = {}
+
+
+def weather_name(code: Optional[int]) -> str:
+    if code is None:
+        return "不明"
+    return WEATHER_NAMES.get(int(code), "不明")
+
+
+def normalize_postal(postal) -> Optional[str]:
+    """ハイフン・空白・全角数字を許して 7 桁の数字にする。不正なら None。"""
+    text = str(postal or "").translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+    digits = re.sub(r"[\s\-ー－‐]", "", text)
+    return digits if re.fullmatch(r"\d{7}", digits) else None
+
+
+def _finite(value) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _coords(lat, lon) -> Optional[tuple]:
+    lat, lon = _finite(lat), _finite(lon)
+    if lat is None or lon is None or not -90 <= lat <= 90 or not -180 <= lon <= 180:
+        return None
+    return lat, lon
+
+
+def _lookup_heartrails(client: httpx.Client, digits: str) -> Optional[dict]:
+    response = client.get(HEARTRAILS_URL, params={"method": "searchByPostal", "postal": digits})
+    response.raise_for_status()
+    locations = (response.json().get("response") or {}).get("location") or []
+    if not locations:
+        return None
+    first = locations[0]
+    coords = _coords(first.get("y"), first.get("x"))
+    if coords is None:
+        return None
+    return {"postal": digits, "prefecture": first.get("prefecture", ""), "city": first.get("city", ""),
+            "town": first.get("town", ""), "lat": coords[0], "lon": coords[1]}
+
+
+def _lookup_zipcloud(client: httpx.Client, digits: str) -> Optional[dict]:
+    """バックアップ。zipcloud は座標を返さないので、住所の市区町村で HeartRails の座標を引く。"""
+    response = client.get(ZIPCLOUD_URL, params={"zipcode": digits})
+    response.raise_for_status()
+    results = response.json().get("results") or []
+    if not results:
+        return None
+    first = results[0]
+    prefecture, city, town = first.get("address1", ""), first.get("address2", ""), first.get("address3", "")
+    geo = client.get(HEARTRAILS_URL, params={"method": "getTowns", "prefecture": prefecture, "city": city})
+    geo.raise_for_status()
+    towns = (geo.json().get("response") or {}).get("location") or []
+    coords = next((c for c in (_coords(t.get("y"), t.get("x")) for t in towns) if c), None)
+    if coords is None:
+        return None
+    return {"postal": digits, "prefecture": prefecture, "city": city, "town": town,
+            "lat": coords[0], "lon": coords[1]}
+
+
+def lookup_postal_code(postal: str) -> Optional[dict]:
+    """郵便番号から {"postal","prefecture","city","town","lat","lon"} を返す。不正・未登録・通信失敗は None。"""
+    digits = normalize_postal(postal)
+    if digits is None:
+        return None
+    try:
+        with httpx.Client(timeout=TIMEOUT_SECONDS) as client:
+            for lookup in (_lookup_heartrails, _lookup_zipcloud):
+                try:
+                    found = lookup(client, digits)
+                except (httpx.HTTPError, ValueError, AttributeError) as exc:
+                    logger.warning("郵便番号の検索に失敗しました (%s): %s", lookup.__name__, exc)
+                    continue
+                if found:
+                    return found
+    except httpx.HTTPError as exc:
+        logger.warning("郵便番号の検索に失敗しました: %s", exc)
+    return None
+
+
+def _parse_weather(data: dict) -> Optional[OutdoorWeather]:
+    current = data.get("current") or {}
+    temperature, humidity = _finite(current.get("temperature_2m")), _finite(current.get("relative_humidity_2m"))
+    if temperature is None or humidity is None or not 0 <= humidity <= 100:
+        return None
+    daily = data.get("daily") or {}
+
+    def today(key):
+        values = daily.get(key) or []
+        return values[0] if values else None
+
+    code = _finite(current.get("weather_code"))
+    code = int(code) if code is not None else None
+    pop = _finite(today("precipitation_probability_max"))
+    return OutdoorWeather(
+        temperature=temperature, humidity=humidity, weather_name=weather_name(code), weather_code=code,
+        temp_max=_finite(today("temperature_2m_max")), temp_min=_finite(today("temperature_2m_min")),
+        pop=int(pop) if pop is not None else None,
+        apparent_temperature=_finite(current.get("apparent_temperature")),
+        precipitation=_finite(current.get("precipitation")), wind_speed=_finite(current.get("wind_speed_10m")))
+
+
+def fetch_weather(lat: float, lon: float) -> Optional[OutdoorWeather]:
+    """現在地の外気・天気を返す（15 分キャッシュ）。取得できないときは None。"""
+    coords = _coords(lat, lon)
+    if coords is None:
+        return None
+    key = (round(coords[0], 3), round(coords[1], 3))
+    now = time.monotonic()
+    cached = _weather_cache.get(key)
+    if cached:
+        fetched_at, value, retry_at = cached
+        if now < retry_at or (value is not None and now - fetched_at < WEATHER_TTL_SECONDS):
+            return value
+    params = {"latitude": coords[0], "longitude": coords[1], "timezone": "Asia/Tokyo",
+              "current": "temperature_2m,relative_humidity_2m,weather_code,apparent_temperature,precipitation,wind_speed_10m",
+              "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"}
+    result = None
+    try:
+        with httpx.Client(timeout=TIMEOUT_SECONDS) as client:
+            response = client.get(OPEN_METEO_URL, params=params)
+            response.raise_for_status()
+            result = _parse_weather(response.json())
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        logger.warning("天気の取得に失敗しました: %s", exc)
+    if result is not None:
+        _weather_cache[key] = (now, result, 0.0)
+        return result
+    previous = cached[1] if cached and cached[1] is not None and now - cached[0] < MAX_STALE_SECONDS else None
+    _weather_cache[key] = (cached[0] if previous else now, previous, now + FAILURE_TTL_SECONDS)
+    return previous
+
+
+def clear_cache() -> None:
+    _weather_cache.clear()

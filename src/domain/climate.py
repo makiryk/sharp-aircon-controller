@@ -54,6 +54,22 @@ class AirPurifierState:
     humidifying: Optional[bool] = None
 
 @dataclass
+class OutdoorWeather:
+    """現在地の外気・天気（Open-Meteo）。"""
+    temperature: float          # 外気温 (℃)
+    humidity: float             # 外気湿度 (%)
+    weather_name: str           # 晴れ / 雨 など
+    weather_code: Optional[int] = None  # WMO weather code
+    temp_max: Optional[float] = None    # 本日の最高気温 (℃)
+    temp_min: Optional[float] = None    # 本日の最低気温 (℃)
+    pop: Optional[int] = None           # 本日の最大降水確率 (%)
+    apparent_temperature: Optional[float] = None  # 体感温度 (℃)
+    precipitation: Optional[float] = None  # 現在の降水量 (mm)
+    wind_speed: Optional[float] = None     # 風速 (km/h)
+    location_name: str = ""     # 例: 東京都千代田区
+
+
+@dataclass
 class ClimateSpatialSnapshot:
     timestamp: datetime
     sensors: List[SensorMetric]
@@ -61,6 +77,7 @@ class ClimateSpatialSnapshot:
     air_purifier: Optional[AirPurifierState] = None
     outdoor_temperature: Optional[float] = None
     outdoor_humidity: Optional[float] = None
+    outdoor_weather: Optional[OutdoorWeather] = None
     
     # 計算集約値
     temp_min: float = 0.0

@@ -39,6 +39,15 @@ household.notes は自由記述の補足情報として参考にしますが、�
 頻繁な運転モードの切り替え（特に冷房と暖房の往復、短時間でのON/OFF）は厳禁です。室温が多少目標から外れていても、一度決めた運転モード（冷房または暖房）は原則1時間以上維持し、風量や風向の微調整にとどめてください。
 """
 
+SYSTEM_PROMPT += """
+外気・天気（snapshot.outdoor_weather。null のときは外気情報なしとして従来どおり判断）:
+location_name（現在地）、temperature（外気温）、humidity（外気湿度）、apparent_temperature（体感温度）、weather_name（天気）、temp_max / temp_min（本日の最高/最低気温）、pop（降水確率）、precipitation（降水量）を参考にします。
+外気温が高く本日の最高気温も高い、または日射の強い晴天の日中は、日射負荷の増加を見込んで先回りで冷房を維持・強化し、窓際（has_solar_radiation）の温度上昇に備えます。夕方以降に外気温が下がる見込みなら、過冷却を避けて設定温度を緩めます。
+外気湿度が高い、または雨・降水確率が高い日は、室内の湿度上昇を見込んで除湿を優先し、換気に頼らず除湿・弱冷房で湿度を整えます。外気が室温より低く乾燥している場合は、冷房を弱めて送風や換気の併用を提案します。
+冬は外気温が低いほど窓際の冷気と足元の冷えに注意します。外気情報は先回りの参考であり、居住域の実測値と家族構成への配慮、運転モード安定維持の規則を上書きしません。
+外気の根拠を使ったときは reasoning と user_message_ja に簡潔に記載します。
+"""
+
 JST = timezone(timedelta(hours=9), name="JST")
 TIME_GUIDELINES = {
     "sleep": "就寝時間帯。過冷却を避けて冷房・除湿を維持し、静音または微風と水平風向で安眠を支えます。",
@@ -117,6 +126,7 @@ class GeminiDecisionEngine:
             "required": ["should_change", "commands", "reasoning", "user_message_ja"]}
         snapshot_data = asdict(snapshot)
         snapshot_data["household"] = snapshot.household.model_dump() if snapshot.household else None
+        snapshot_data["outdoor_weather"] = asdict(snapshot.outdoor_weather) if snapshot.outdoor_weather else None
         payload = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                    "contents": [{"parts": [{"text": json.dumps({"snapshot": snapshot_data,
                      "user_preference": user_preference or {}, **time_context()}, default=str, ensure_ascii=False)}]}],
@@ -139,6 +149,11 @@ class GeminiDecisionEngine:
         di = calculate_discomfort_index(t, h)
         command = AirconControlCommand()
         reasons = [f"居住域{t:.1f}℃、湿度{h:.1f}%、DI={di:.1f}、SI={snapshot.vertical_temp_diff:.1f}℃"]
+        weather = snapshot.outdoor_weather
+        if weather is not None:
+            place = f"{weather.location_name}の" if weather.location_name else ""
+            reasons.append(f"{place}外気{weather.temperature:.1f}℃・湿度{weather.humidity:.0f}%・{weather.weather_name}"
+                           + (f"・降水確率{weather.pop}%" if weather.pop is not None else ""))
         if not all(math.isfinite(v) for v in (t, h, di, snapshot.vertical_temp_diff)) or not 0 < h <= 100 or not human and t == 0:
             reasons.append("有効な居住域データがないため現状維持")
         elif not snapshot.aircon.is_on:

@@ -101,6 +101,12 @@ class InterfaceService:
                             and room.x + room.width <= floor.width_meters
                             and room.y + room.depth <= floor.depth_meters)):
                 raise ValueError("部屋の座標・サイズはフロアの範囲内に指定してください")
+        loc = layout.location
+        if (loc.latitude is None) != (loc.longitude is None):
+            raise ValueError("緯度と経度は両方指定してください")
+        if loc.latitude is not None and not (math.isfinite(loc.latitude) and math.isfinite(loc.longitude)
+                                             and -90 <= loc.latitude <= 90 and -180 <= loc.longitude <= 180):
+            raise ValueError("緯度・経度が範囲外です")
         ids = [item.id for item in [*layout.furniture, *layout.devices]]
         if len(set(ids)) != len(ids):
             raise ValueError("配置IDが重複しています")

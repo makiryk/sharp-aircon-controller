@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -12,6 +13,7 @@ from pydantic import BaseModel, StrictBool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from src.adapters.weather.client import fetch_weather, lookup_postal_code, normalize_postal
 from src.core.interface_service import InterfaceService, build_interface_controller, layout_path
 from src.core.scheduler import AutoAirconController
 from src.domain.aircon import AirconControlCommand, UserFeedback
@@ -78,6 +80,27 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
     @app.post("/api/layout")
     async def save_layout(layout: FloorMapLayout):
         return await service.save_layout(layout)
+
+    @app.get("/api/location/lookup")
+    async def lookup_location(postal: str):
+        """郵便番号から住所と座標を検索する（保存はレイアウト保存で行う）。"""
+        if normalize_postal(postal) is None:
+            raise ValueError("郵便番号は7桁の数字で入力してください（例: 100-0001）")
+        found = await asyncio.to_thread(lookup_postal_code, postal)
+        if found is None:
+            return JSONResponse(status_code=404, content={"detail": "該当する住所を取得できませんでした。郵便番号と通信環境を確認してください"})
+        return found
+
+    @app.get("/api/weather")
+    async def get_weather():
+        """layout.location の座標における現在の外気・天気。未設定・取得失敗は weather: null。"""
+        location = service.controller.aggregator.layout.location
+        if location.latitude is None or location.longitude is None:
+            return {"configured": False, "weather": None, "location": location}
+        weather = await asyncio.to_thread(fetch_weather, location.latitude, location.longitude)
+        if weather is not None:
+            weather = replace(weather, location_name=f"{location.prefecture}{location.city}")
+        return {"configured": True, "weather": weather, "location": location}
 
     @app.get("/api/status")
     async def status():

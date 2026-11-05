@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import List
+from src.adapters.weather.client import fetch_weather
 from src.config import settings
 from src.domain.climate import AirconState, ClimateSpatialSnapshot, SensorMetric, calculate_discomfort_index
 
@@ -103,28 +104,44 @@ class ClimateAggregator:
     async def collect_snapshot(self) -> ClimateSpatialSnapshot:
         """Whole-home view (all sensors); `aircon` is the first unit, `aircons` lists every unit."""
         readings, aircons = await self._readings()
-        return self._build(readings, aircons[0], aircons, zone=None)
+        weather = await self._outdoor_weather()
+        return self._build(readings, aircons[0], aircons, zone=None, weather=weather)
 
     async def collect_snapshots(self) -> List[ClimateSpatialSnapshot]:
         """One snapshot per aircon, each built from the sensors in that unit's zone."""
         readings, aircons = await self._readings()
+        weather = await self._outdoor_weather()
         zones = {d.id: d.zone for d in self.layout.devices}
         result = []
         for aircon in aircons:
             try:
-                result.append(self._build(readings, aircon, aircons, zone=zones.get(aircon.device_id)))
+                result.append(self._build(readings, aircon, aircons, zone=zones.get(aircon.device_id), weather=weather))
             except RuntimeError as exc:
                 logger.warning("Aircon %s skipped: %s", aircon.device_id, exc)
         if not result and aircons:
             try:
-                result.append(self._build(readings, aircons[0], aircons, zone=None))
+                result.append(self._build(readings, aircons[0], aircons, zone=None, weather=weather))
             except RuntimeError:
                 pass
         if not result:
             raise RuntimeError("No aircon has fresh sensor data in its zone")
         return result
 
-    def _build(self, readings, aircon, aircons, zone) -> ClimateSpatialSnapshot:
+    async def _outdoor_weather(self):
+        """layout.location に座標があるときだけ外気・天気を取得する。失敗しても制御は止めない（None）。"""
+        location = getattr(self.layout, "location", None)
+        if location is None or location.latitude is None or location.longitude is None:
+            return None
+        try:
+            weather = await asyncio.to_thread(fetch_weather, location.latitude, location.longitude)
+        except Exception as exc:  # 天気は補助情報。取得失敗で空調制御を止めない
+            logger.warning("Weather unavailable: %s", exc)
+            return None
+        if weather is None:
+            return None
+        return replace(weather, location_name=f"{location.prefecture}{location.city}")
+
+    def _build(self, readings, aircon, aircons, zone, weather=None) -> ClimateSpatialSnapshot:
         if zone is not None:
             zone_readings = [r for r in readings if r[0].zone == zone]
             if zone_readings:
@@ -153,8 +170,11 @@ class ClimateAggregator:
         ceiling = [s.temperature for s in sensors if s.height_level == "ceiling"]
         temp, humidity = mean(s.temperature for s in human), mean(s.humidity for s in human)
         outdoor = next((a.outdoor_temperature for a in [aircon, *aircons] if a.outdoor_temperature is not None), None)
+        if outdoor is None and weather is not None:
+            outdoor = weather.temperature
         return ClimateSpatialSnapshot(timestamp=datetime.now(timezone.utc), sensors=sensors, aircon=aircon,
             air_purifier=purifiers[0] if purifiers else None, outdoor_temperature=outdoor,
+            outdoor_humidity=weather.humidity if weather else None, outdoor_weather=weather,
             temp_min=min(s.temperature for s in sensors), temp_max=max(s.temperature for s in sensors),
             vertical_temp_diff=mean(ceiling) - mean(seating) if ceiling and seating else 0.0,
             human_zone_temp=temp, human_zone_humidity=humidity, human_zone_di=calculate_discomfort_index(temp, humidity),

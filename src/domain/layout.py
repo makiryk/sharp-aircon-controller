@@ -67,8 +67,18 @@ class HouseholdProfile(BaseModel):
     notes: Optional[str] = None
 
 
+class LocationProfile(BaseModel):
+    """現在地（郵便番号から解決した市区町村と座標）。外気・天気の取得に使う。"""
+    postal_code: str = ""
+    city: str = ""
+    prefecture: str = ""
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+
+
 class FloorMapLayout(BaseModel):
     household: HouseholdProfile = Field(default_factory=HouseholdProfile)
+    location: LocationProfile = Field(default_factory=LocationProfile)
     floor: FloorDimension = Field(default_factory=FloorDimension)
     rooms: List[RoomArea] = Field(default_factory=list)
     walls: List[WallItem] = Field(default_factory=list)
