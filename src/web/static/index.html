@@ -3,14 +3,15 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>空間コンフォート | SHARP</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script></head>
 <body>
 <header><div class="brand"><span class="brand-icon">◈</span><div>空間コンフォート<small>SHARP AIR • SPATIAL CLIMATE</small></div></div><span id="connection" role="status">接続しています…</span></header>
-<main>
+<nav class="tabs" role="tablist" aria-label="画面切り替え"><button type="button" role="tab" id="tab-ops" data-tab="ops" aria-controls="main-content" aria-selected="true">快適モニター・操作</button><button type="button" role="tab" id="tab-settings" data-tab="settings" aria-controls="main-content" aria-selected="false">間取り・設定</button></nav>
+<main id="main-content" role="tabpanel" class="tab-ops">
 <section class="map-section">
   <div class="section-heading"><div><p class="eyebrow">LIVE FLOOR MAP</p><h1 id="room-title">リビング</h1></div><span class="pill">0.5 m グリッド</span></div>
-  <div class="toolbar"><div class="view-switch" role="group" aria-label="表示モード"><button type="button" data-view="2d" class="active" aria-pressed="true">2D 平面</button><button type="button" data-view="iso" aria-pressed="false">2.5D 鳥瞰</button><button type="button" data-view="3d" aria-pressed="false">3D 空間</button></div><label><input type="checkbox" id="heatmap" checked> 温度ヒートマップ</label><label><input type="checkbox" id="airflow" checked> 気流</label><button type="button" id="reset-camera" hidden>視点リセット</button><button id="save">レイアウト保存</button></div>
+  <div class="toolbar"><div class="view-switch" role="group" aria-label="表示モード"><button type="button" data-view="2d" class="active" aria-pressed="true">2D 平面</button><button type="button" data-view="iso" aria-pressed="false">2.5D 鳥瞰</button><button type="button" data-view="3d" aria-pressed="false">3D 空間</button></div><label><input type="checkbox" id="heatmap" checked> 温度ヒートマップ</label><label><input type="checkbox" id="airflow" checked> 気流</label><button type="button" id="reset-camera" hidden>視点リセット</button><button id="save" class="settings-only">レイアウト保存</button></div>
   <div class="canvas-wrap"><canvas id="floor-map" aria-label="家具と機器をドラッグして配置するフロアマップ"></canvas><div id="three-container" hidden aria-label="3D 空間ビュー（ドラッグで回転、ホイールでズーム、右ドラッグで移動）"></div></div>
   <div class="legend"><span>低温 22℃</span><i></i><span>28℃ 高温</span></div>
   <p class="hint" id="view-hint">家具・機器をドラッグして移動。タップすると詳細を編集できます。色はセンサー実測値からの推定です。</p>
-  <fieldset class="household-settings editor">
+  <fieldset class="household-settings editor settings-only">
     <legend>家族構成（AI配慮設定）</legend>
     <div class="household-options">
       <label><input id="has-baby" type="checkbox"> 👶 乳幼児・赤ちゃんがいる</label>
@@ -21,7 +22,7 @@
     <textarea id="household-notes" rows="3" placeholder="例: 犬が床面で寝ている、赤ちゃんのお昼寝時は静音優先、など"></textarea>
     <small class="muted">AI診断時に直撃風の禁止や床面温度・湿度管理へ優先的に配慮します。</small>
   </fieldset>
-  <details class="editor" open><summary>間取り・配置を編集</summary>
+  <details class="editor settings-only" open><summary>間取り・配置を編集</summary>
     <div class="fields"><label>幅 (m)<input id="room-width" type="number" min="1" max="50" step="0.1"></label><label>奥行 (m)<input id="room-depth" type="number" min="1" max="50" step="0.1"></label><button id="resize-room">部屋サイズ更新</button></div>
     <div class="fields"><label>家具<select id="furniture-type"><option value="sofa">ソファ</option><option value="table">テーブル</option><option value="bed">ベッド</option><option value="desk">デスク</option><option value="window">窓</option><option value="other">その他</option></select></label><button id="add-furniture">家具を追加</button><button id="add-room">部屋を追加</button><button id="add-wall">壁追加</button></div>
     <div id="selection" hidden><h3 id="selected-title"></h3><div id="common-fields" class="fields"><label>名前<input id="item-name"></label><label>X (m)<input id="item-x" type="number" min="0" step="0.1"></label><label>Y (m)<input id="item-y" type="number" min="0" step="0.1"></label></div>
@@ -33,7 +34,7 @@
     </div>
   </details>
 </section>
-<aside>
+<aside class="ops-only">
   <section class="card"><p class="eyebrow">ROOM COMFORT</p><div class="temperature"><span id="human-temp">—</span><small>℃</small></div><p class="muted">居住域の湿度 <span id="human-humidity">—</span></p><div class="metrics"><div><strong id="stratification">—</strong><small>上下温度差</small></div><div><strong id="di">—</strong><small>不快指数 DI</small></div></div></section>
   <section class="card"><p class="eyebrow">AIR CONDITIONER</p><h2>現在の運転状態 <span id="power" class="pill">—</span></h2><dl id="aircon-state"></dl><div><span>プラズマクラスター</span> <button type="button" data-feature="plasmacluster" data-value="on">ON</button> <button type="button" data-feature="plasmacluster" data-value="off">OFF</button></div><details><summary>手動で操作</summary><form id="control-form"><div class="fields"><label>電源<select name="power"><option value="on">ON</option><option value="off">OFF</option></select></label><label>モード<select name="mode"><option value="cool">冷房</option><option value="heat">暖房</option><option value="dry">除湿</option><option value="fan">送風</option><option value="auto">自動</option></select></label><label>温度 (℃)<input name="target_temperature" type="number" min="18" max="30" step="1" value="26" required></label><label>風量<select name="air_volume"><option value="auto">自動</option><option value="silent">静音</option><option value="low">弱</option><option value="med">中</option><option value="high">強</option></select></label><label>風向<select name="air_direction"><option value="auto">自動</option><option value="horizontal">水平</option><option value="lower">下向き</option></select></label></div><button type="submit">設定を反映</button></form></details></section>
   <section class="card"><h2>空気清浄機</h2><p id="purifier-humidity-state">加湿状態: 不明</p><div>加湿 <button type="button" data-feature="purifier_humidification" data-value="on">ON</button> <button type="button" data-feature="purifier_humidification" data-value="off">OFF</button></div><div>運転モード <select id="purifier-mode"><option value="auto">自動</option><option value="sleep">おやすみ</option><option value="pollen">花粉</option><option value="quiet">静音</option><option value="medium">中</option><option value="high">強</option><option value="effective">パワフル吸じん</option></select><button type="button" id="apply-purifier-mode">適用</button><button type="button" data-feature="purifier_mode" data-value="effective">パワフル吸じん</button></div></section><section class="card ai-card"><p class="eyebrow">GEMINI • CLIMATE INTELLIGENCE</p><h2>空間に合わせた、心地よさ。</h2><p id="ai-message">診断を実行すると、AIの提案をここに表示します。</p><p id="ai-reasoning" class="muted"></p><div class="auto-control"><label class="auto-switch"><input id="auto-control" type="checkbox" role="switch" disabled aria-labelledby="auto-control-label"><span class="switch-track" aria-hidden="true"></span><span id="auto-control-label" role="status">AI自動制御: 確認中</span></label><span id="auto-paused" class="pill paused-badge" hidden>停止中</span></div><label for="feedback-room">対象の部屋・機器</label><select id="feedback-room"><option value="">すべての部屋</option></select><fieldset class="feedback"><legend>&#12356;&#12414;&#12398;&#20307;&#24863;&#65288;&#20219;&#24847;&#65289;</legend><div class="feedback-options">

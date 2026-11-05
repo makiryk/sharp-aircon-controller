@@ -235,7 +235,7 @@ function roomCorners(r){return {nw:[r.x,r.y],ne:[r.x+r.width,r.y],sw:[r.x,r.y+r.
 function handleAt(p){if(!isRoomItem(selected))return null;const rad=HANDLE_PX/pxPerMeter();for(const [k,[cx,cy]] of Object.entries(roomCorners(selected)))if(Math.abs(p.x-cx)<=rad&&Math.abs(p.y-cy)<=rad)return k;return null;}
 const inRoom=(r,x,y,w=0,d=0)=>x>=r.x-1e-9&&y>=r.y-1e-9&&x+w<=r.x+r.width+1e-9&&y+d<=r.y+r.depth+1e-9;
 canvas.addEventListener('pointerdown',e=>{
-  if(!viewport||!layout)return;
+  if(!viewport||!layout||activeTab!=='settings')return;
   if(isWall(selected)&&viewMode!=='iso'){const p0=locationOf(e),rad=HANDLE_PX/pxPerMeter(),w=selected,e1=Math.hypot(p0.x-w.x1,p0.y-w.y1),e2=Math.hypot(p0.x-w.x2,p0.y-w.y2);if(Math.min(e1,e2)<=rad){dragging={id:e.pointerId,item:w,mode:'wallend',end:e1<=e2?1:2,z:0};canvas.setPointerCapture(e.pointerId);return;}}
   const corner=handleAt(locationOf(e));
   if(corner){const r=selected;dragging={id:e.pointerId,item:r,mode:'resize',corner,right:r.x+r.width,bottom:r.y+r.depth,z:0};canvas.setPointerCapture(e.pointerId);return;}
@@ -464,7 +464,7 @@ function ray3D(e){const r=T.renderer.domElement.getBoundingClientRect();T.raycas
 // 機器・家具を部屋より優先して選ぶ
 function hit3D(e){const hits=ray3D(e).intersectObjects(T.pickables,true).filter(h=>h.object.isMesh);let room=null;
   for(const h of hits){let o=h.object;while(o&&!o.userData.item)o=o.parent;if(!o)continue;if(!isRoomItem(o.userData.item))return {item:o.userData.item,point:h.point};room??={item:o.userData.item,point:h.point};}return room;}
-function down3D(e){if(!layout||e.button!==0)return;const hit=hit3D(e);T.down={x:e.clientX,y:e.clientY,hit};
+function down3D(e){if(!layout||e.button!==0||activeTab!=='settings')return;const hit=hit3D(e);T.down={x:e.clientX,y:e.clientY,hit};
   if(hit&&!isRoomItem(hit.item)){T.controls.enabled=false;selectItem(hit.item);T.drag={id:e.pointerId,item:hit.item,plane:new THREE.Plane(new THREE.Vector3(0,1,0),-hit.point.y),dx:hit.point.x-hit.item.x,dz:hit.point.z-hit.item.y,moved:false};T.el.setPointerCapture(e.pointerId);}}
 function move3D(e){const g=T?.drag;if(!g||e.pointerId!==g.id)return;const p=ray3D(e).ray.intersectPlane(g.plane,new THREE.Vector3());if(!p)return;const r1=v=>Math.round(v*10)/10,nx=r1(p.x-g.dx),ny=r1(p.z-g.dz);
   if(nx===g.item.x&&ny===g.item.y)return;g.item.x=nx;g.item.y=ny;clampItem(g.item);g.moved=true;markDirty();}
@@ -473,17 +473,32 @@ function up3D(e){if(!T)return;if(T.drag){if(T.drag.moved)showSelection();T.drag=
 const VIEW_HINTS={'2d':'家具・機器をドラッグして移動。タップすると詳細を編集できます。色はセンサー実測値からの推定です。',
   iso:'2.5D 鳥瞰: 機器は設置高さに浮かせて描き、点線（ドロップライン）と床の影で床面位置を示します。ドラッグで床面上を移動できます。',
   '3d':'3D 空間: ドラッグで回転・ホイールでズーム・右ドラッグで移動。家具・機器はクリックで選択、ドラッグで水平に移動できます。'};
+const OPS_HINT='リアルタイム表示（閲覧専用）。色はセンサー実測値からの推定です。配置の編集は「間取り・設定」タブで行えます。';
+function updateHint(){$('view-hint').textContent=activeTab==='settings'?VIEW_HINTS[viewMode]:OPS_HINT;}
 async function setView(mode){
   if(!VIEW_HINTS[mode])mode='2d';
   if(mode==='3d'){try{await ensureThree();if(!T)init3D();}catch(e){notice('3D 表示用のライブラリ（Three.js）を読み込めませんでした。ネットワーク接続を確認してください',true);return;}}
   viewMode=mode;dragging=null;try{localStorage.setItem('floorView',mode);}catch{}
   for(const b of document.querySelectorAll('.view-switch button')){const on=b.dataset.view===mode;b.classList.toggle('active',on);b.setAttribute('aria-pressed',String(on));}
-  canvas.hidden=mode==='3d';$('three-container').hidden=mode!=='3d';$('reset-camera').hidden=mode!=='3d';$('view-hint').textContent=VIEW_HINTS[mode];
+  canvas.hidden=mode==='3d';$('three-container').hidden=mode!=='3d';$('reset-camera').hidden=mode!=='3d';updateHint();
   if(mode==='3d')size3D();else resize();
 }
 for(const b of document.querySelectorAll('.view-switch button'))b.addEventListener('click',()=>setView(b.dataset.view));
 $('reset-camera').onclick=resetCamera;
 new ResizeObserver(resize).observe(canvas);
+let activeTab='ops';
+function setTab(tab,persist=true){
+  if(tab!=='settings')tab='ops';
+  activeTab=tab;dragging=null;
+  if(tab==='ops'){try{selectItem(null);}catch{}}
+  if(persist){try{localStorage.setItem('activeTab',tab);}catch{}}
+  $('main-content').className='tab-'+tab;
+  for(const b of document.querySelectorAll('.tabs [data-tab]')){const on=b.dataset.tab===tab;b.setAttribute('aria-selected',String(on));b.tabIndex=on?0:-1;}
+  updateHint();
+  requestAnimationFrame(()=>{if(viewMode==='3d')size3D();else resize();heatDirty=true;});
+}
+for(const b of document.querySelectorAll('.tabs [data-tab]'))b.addEventListener('click',()=>setTab(b.dataset.tab));
+{let t='ops';try{t=localStorage.getItem('activeTab')||'ops';}catch{}setTab(t,false);}
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
 function feedbackRoomPicker(){const select=$('feedback-room'),value=select.value;select.replaceChildren(new Option('すべての部屋',''));const zones=new Set((layout.devices||[]).map(d=>d.zone).filter(Boolean));for(const zone of zones){const room=(layout.rooms||[]).find(r=>r.zone===zone);select.add(new Option(room?.name||({living:'リビング',bedroom:'寝室'}[zone])||zone,zone));}for(const d of layout.devices.filter(d=>d.type==='sharp_aircon'))select.add(new Option(d.name||d.id,d.id));select.value=value;}
 async function start(){try{layout=await api('/api/layout');loadHousehold();feedbackRoomPicker();$('room-title').textContent=layout.room.name;$('room-width').value=floorOf().width_meters;$('room-depth').value=floorOf().depth_meters;document.querySelector('.section-heading .pill').textContent=`${floorOf().grid_size} m グリッド`;resize();await poll();}catch(e){notice(e.message,true);}finally{setTimeout(pollLoop,3000);}}
