@@ -16,7 +16,10 @@ services:
       - SHARP_AIR_PURIFIER_IP=${SHARP_AIR_PURIFIER_IP}
       - WEB_HOST=0.0.0.0
       - WEB_PORT=8000
-      - AUTO_TUNE_INTERVAL_MINUTES=10
+      - AUTO_TUNE_INTERVAL_MINUTES=30
+      - MIN_CHANGE_INTERVAL_SECONDS=2400
+      - MIN_MODE_CHANGE_INTERVAL_SECONDS=3600
+      - DEADBAND_TEMP=0.6
       - MOCK_MODE=${MOCK_MODE:-false}
     volumes:
       # マップ配置データ（layout.json）をホスト側で永続化

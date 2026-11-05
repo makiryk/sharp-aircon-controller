@@ -20,7 +20,19 @@ def test_interval_and_force(aware):
     assert "チャタリング防止インターバル待機中" in result.reasoning
     assert original.should_change
     assert guard.filter_decision(original, snapshot().aircon, now, force=True).should_change
-    assert guard.filter_decision(original, snapshot().aircon, now - timedelta(seconds=1801)).should_change
+    assert guard.filter_decision(original, snapshot().aircon, now - timedelta(seconds=2401)).should_change
+
+
+def test_mode_change_buffer():
+    guard = SafetyGuard()
+    assert guard.min_mode_change_interval_seconds == 3600 and guard.deadband_temp == 0.6
+    now = datetime.now(timezone.utc)
+    result = guard.filter_decision(decision(mode="heat", power="on"), snapshot().aircon, None,
+                                   last_mode_change_time=now - timedelta(seconds=3000))
+    assert result.commands.mode is None and result.commands.power is None
+    assert "安定化バッファ" in result.reasoning
+    assert guard.filter_decision(decision(mode="heat"), snapshot().aircon, None,
+                                 last_mode_change_time=now - timedelta(seconds=3601)).commands.mode == "heat"
 
 
 @pytest.mark.parametrize("mode,current,target,expected", [
@@ -38,6 +50,7 @@ def test_limits(mode, current, target, expected):
 def test_deadband_and_other_changes():
     guard = SafetyGuard()
     assert not guard.filter_decision(decision(target_temperature=26.2), snapshot().aircon, None).should_change
+    assert not guard.filter_decision(decision(target_temperature=26.5), snapshot().aircon, None).should_change
     assert guard.filter_decision(decision(target_temperature=26.2, mode="dry"), snapshot().aircon, None).should_change
 
 

@@ -162,3 +162,21 @@ async def test_exact_device_in_shared_room_only_controls_that_device():
     assert len(result) == 1
     assert result[0][0] is snapshots[0]
     ctl.echonet_client.set_aircon_state.assert_called_once()
+
+
+def test_mode_change_buffer(monkeypatch):
+    now = datetime(2026, 11, 5, 12, tzinfo=ai_engine.JST)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(scheduler, "datetime", Clock)
+    ctl = controller()
+    assert ctl.safety_guard.min_mode_change_interval_seconds == 3600
+    assert not ctl._mode_recently_changed("aircon")
+    ctl.last_mode_change_times["aircon"] = now - timedelta(seconds=3599)
+    assert ctl._mode_recently_changed("aircon")
+    ctl.last_mode_change_times["aircon"] = now - timedelta(seconds=3600)
+    assert not ctl._mode_recently_changed("aircon")

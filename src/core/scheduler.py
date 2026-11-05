@@ -59,6 +59,7 @@ class AutoAirconController:
             min_change_interval_seconds=settings.min_change_interval_seconds)
         self.echonet_client = echonet_client
         self.last_change_times: Dict[str, datetime] = {}
+        self.last_mode_change_times: Dict[str, datetime] = {}
         self.last_snapshot = None
         self.last_decision = None
         self.last_decisions: Dict[str, AIControlDecision] = {}
@@ -77,6 +78,18 @@ class AutoAirconController:
 
     def record_change(self, key: str):
         self.last_change_times[key] = datetime.now(timezone.utc)
+
+    def record_mode_change(self, key: str):
+        self.last_mode_change_times[key] = datetime.now(timezone.utc)
+
+    def _mode_recently_changed(self, key: str) -> bool:
+        """True while the long stabilization buffer after a mode / power change is still running."""
+        last = self.last_mode_change_times.get(key)
+        now = datetime.now(timezone.utc)
+        interval = self.safety_guard.min_mode_change_interval_seconds
+        if is_sleep_time(now):
+            interval = max(interval, settings.sleep_min_change_interval_seconds)
+        return last is not None and (now - last).total_seconds() < interval
 
     def _recently_changed(self, key: str) -> bool:
         last = self.last_change_times.get(key)
@@ -138,6 +151,8 @@ class AutoAirconController:
         aircon_fields = ("power", "mode", "target_temperature", "air_volume", "air_direction", "plasmacluster")
         if not force and self._recently_changed(key):
             self._drop(decision, aircon_fields, "チャタリング防止インターバル待機中")
+        if not force and self._mode_recently_changed(key):
+            self._drop(decision, ("mode", "power"), "運転モード/電源の切り替え待機中（安定化バッファ）")
         if snapshot.aircon.stale:
             self._drop(decision, aircon_fields, "エアコンの最新状態を取得できないため操作しません")
         purifier = snapshot.air_purifier
@@ -158,13 +173,13 @@ class AutoAirconController:
         previous = self._last_control_snapshots.get(key)
         if previous is not None and not force:
             stable = (abs(snapshot.human_zone_temp - previous.human_zone_temp) <= self.safety_guard.deadband_temp
-                      and abs(snapshot.human_zone_di - previous.human_zone_di) <= 0.5)
-            temperature_only = (decision.commands.target_temperature is not None and all(
-                value is None for name, value in decision.commands.model_dump().items()
-                if name != "target_temperature"))
-            if stable and temperature_only:
-                decision.should_change = False
-                decision.reasoning += "。居住域の温度・DI変化がデッドバンド内のため現状維持"
+                      and abs(snapshot.human_zone_di - previous.human_zone_di) <= 0.8)
+            # Inside the deadband, suppress minor tweaks (not mode/power, which have their own guard,
+            # nor purifier/plasmacluster). Explicit user feedback is always honoured.
+            if stable and user_feedback is None:
+                minor = ("target_temperature",)
+                if any(getattr(decision.commands, f) is not None for f in minor):
+                    self._drop(decision, minor, "居住域の温度・DI変化がデッドバンド内のため現状維持")
         if decision.commands.target_temperature is not None:
             mode = decision.commands.mode or snapshot.aircon.operation_mode
             bounds = self.safety_guard.heat_temp_range if mode == "heat" else self.safety_guard.cool_temp_range
@@ -186,6 +201,8 @@ class AutoAirconController:
                 if not ok:
                     raise RuntimeError("Aircon command rejected")
                 self.record_change(key)
+                if command.mode is not None or command.power is not None:
+                    self.record_mode_change(key)
                 # Deadband baseline = conditions at the last successful write (not merely the last cycle).
                 self._last_control_snapshots[key] = snapshot
             if purifier_change:

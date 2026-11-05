@@ -9,10 +9,15 @@ from src.domain.climate import AirconState
 
 class SafetyGuard:
     def __init__(self, min_change_interval_seconds=None, cool_temp_range=(24.0, 28.5),
-                 heat_temp_range=(19.0, 24.0), deadband_temp=0.3):
+                 heat_temp_range=(19.0, 24.0), deadband_temp=None,
+                 min_mode_change_interval_seconds=None):
         if min_change_interval_seconds is None:
             min_change_interval_seconds = settings.min_change_interval_seconds
-        if min_change_interval_seconds < 0 or deadband_temp < 0:
+        if deadband_temp is None:
+            deadband_temp = settings.deadband_temp
+        if min_mode_change_interval_seconds is None:
+            min_mode_change_interval_seconds = settings.min_mode_change_interval_seconds
+        if min_change_interval_seconds < 0 or deadband_temp < 0 or min_mode_change_interval_seconds < 0:
             raise ValueError("Invalid safety settings")
         for bounds in (cool_temp_range, heat_temp_range):
             if len(bounds) != 2 or not all(math.isfinite(v) for v in bounds) or bounds[0] > bounds[1]:
@@ -20,9 +25,10 @@ class SafetyGuard:
         self.min_change_interval_seconds = min_change_interval_seconds
         self.cool_temp_range, self.heat_temp_range = cool_temp_range, heat_temp_range
         self.deadband_temp = deadband_temp
+        self.min_mode_change_interval_seconds = min_mode_change_interval_seconds
 
     def filter_decision(self, decision: AIControlDecision, current_aircon: AirconState,
-                        last_change_time, force=False) -> AIControlDecision:
+                        last_change_time, force=False, last_mode_change_time=None) -> AIControlDecision:
         result = decision.model_copy(deep=True)
         try:
             validate_commands(result.commands)
@@ -67,7 +73,7 @@ class SafetyGuard:
                 setattr(command, field, None)
         if command.air_purifier_airflow == "keep":
             command.air_purifier_airflow = None
-        if target is not None and current is not None and abs(target - current) <= self.deadband_temp:
+        if not force and target is not None and current is not None and abs(target - current) <= self.deadband_temp:
             command.target_temperature = None
         if not any(v is not None for v in command.model_dump().values()):
             result.should_change = False
@@ -77,4 +83,12 @@ class SafetyGuard:
             if elapsed < self.min_change_interval_seconds:
                 result.should_change = False
                 result.reasoning += "。チャタリング防止インターバル待機中"
+        if not force and last_mode_change_time is not None and (
+                command.mode is not None or command.power is not None):
+            elapsed = (datetime.now(last_mode_change_time.tzinfo) - last_mode_change_time).total_seconds()
+            if elapsed < self.min_mode_change_interval_seconds:
+                command.mode = command.power = None
+                result.reasoning += "。運転モード/電源の切り替え待機中（安定化バッファ）"
+                if not any(v is not None for v in command.model_dump().values()):
+                    result.should_change = False
         return result

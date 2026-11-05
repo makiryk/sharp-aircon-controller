@@ -210,8 +210,8 @@ async def test_baby_floor_protection_overrides_hot_feedback(mode, direction):
     assert result.commands.mode is None
     assert result.commands.air_direction == ("horizontal" if direction else None)
     assert result.commands.air_volume in ("low", "silent")
-    assert "????????" in result.reasoning
-    assert "23???" in result.user_message_ja
+    assert "乳幼児に配慮" in result.reasoning
+    assert "乳幼児" in result.user_message_ja
 
 
 async def test_baby_unknown_setting_and_purifier_floor_temperature():
@@ -235,7 +235,7 @@ async def test_pets_purifier_circulation(on, volume, expected):
     s.air_purifier.is_on, s.air_purifier.air_volume = on, volume
     result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s)
     assert result.commands.air_purifier_airflow == expected
-    assert "???????" in result.reasoning
+    assert "ペットに配慮" in result.reasoning
 
 
 async def test_household_stability_and_elderly():
@@ -245,14 +245,14 @@ async def test_household_stability_and_elderly():
     s.aircon.air_volume, s.aircon.air_direction = "low", "horizontal"
     result = await GeminiDecisionEngine(mock_mode=True).evaluate_climate(s)
     assert not result.should_change
-    assert "???????" in result.user_message_ja
+    assert "高齢者に配慮" in result.user_message_ja
 
 
 async def test_household_sent_as_structured_gemini_context(monkeypatch):
     import json
     from src.domain.layout import HouseholdProfile
     s = snapshot()
-    s.household = HouseholdProfile(has_baby=True, has_pets=True, has_elderly=True, notes="????")
+    s.household = HouseholdProfile(has_baby=True, has_pets=True, has_elderly=True, notes="テストメモ")
     def respond(request):
         payload = json.loads(request.content)
         context = json.loads(payload["contents"][0]["parts"][0]["text"])
@@ -261,8 +261,8 @@ async def test_household_sent_as_structured_gemini_context(monkeypatch):
         for flag in ("has_baby", "has_pets", "has_elderly"):
             assert flag in prompt
         return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(
-            {"should_change": False, "commands": {}, "reasoning": "?????", "user_message_ja": "??"})}]}}]})
+            {"should_change": False, "commands": {}, "reasoning": "診断理由", "user_message_ja": "ユーザー通知"})}]}}]})
     factory = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: factory(**kw, transport=httpx.MockTransport(respond)))
     result = await GeminiDecisionEngine(api_key="test").evaluate_climate(s)
-    assert result.reasoning == "?????"
+    assert result.reasoning == "診断理由"

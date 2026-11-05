@@ -19,8 +19,11 @@ class Settings(BaseModel):
     
     web_host: str = os.getenv("WEB_HOST", "0.0.0.0")
     web_port: int = int(os.getenv("WEB_PORT", "8000"))
-    min_change_interval_seconds: int = int(os.getenv("MIN_CHANGE_INTERVAL_SECONDS", "1800"))
-    auto_tune_interval_minutes: int = int(os.getenv("AUTO_TUNE_INTERVAL_MINUTES", "20"))
+    min_change_interval_seconds: int = int(os.getenv("MIN_CHANGE_INTERVAL_SECONDS", "2400"))
+    # 運転モード（冷房/暖房/除湿/送風）変更と電源ON/OFFの最小バッファ間隔
+    min_mode_change_interval_seconds: int = int(os.getenv("MIN_MODE_CHANGE_INTERVAL_SECONDS", "3600"))
+    deadband_temp: float = float(os.getenv("DEADBAND_TEMP", "0.6"))
+    auto_tune_interval_minutes: int = int(os.getenv("AUTO_TUNE_INTERVAL_MINUTES", "30"))
     sleep_auto_tune_interval_minutes: int = int(os.getenv("SLEEP_AUTO_TUNE_INTERVAL_MINUTES", "60"))
     sleep_min_change_interval_seconds: int = int(os.getenv("SLEEP_MIN_CHANGE_INTERVAL_SECONDS", "3600"))
     sleep_start_hour: int = int(os.getenv("SLEEP_START_HOUR", "23"))
