@@ -114,7 +114,7 @@ function render2D(time){
   for(let x=0;x<=r.width_meters;x+=step){let [px]=point(x,0);ctx.moveTo(px,v.y);ctx.lineTo(px,v.y+h);}
   for(let y=0;y<=r.depth_meters;y+=step){let [,py]=point(0,y);ctx.moveTo(v.x,py);ctx.lineTo(v.x+w,py);}ctx.stroke();
   for(const room of layout.rooms||[]){const [rx,ry]=point(room.x,room.y);ctx.strokeStyle=selected===room?'#8affdf':'#4f7390';ctx.lineWidth=selected===room?3:1.5;ctx.strokeRect(rx,ry,room.width*v.scale,room.depth*v.scale);text(room.name,rx+8,ry+16,'#7fb0cf',12);if(selected===room){ctx.fillStyle='#8affdf';for(const [hx,hy] of Object.values(roomCorners(room))){const [px,py]=point(hx,hy);ctx.fillRect(px-4,py-4,8,8);}}}
-  ctx.lineCap='round';ctx.strokeStyle='#506e87';for(const wall of layout.walls||[]){const [ax,ay]=point(wall.x1,wall.y1),[bx,by]=point(wall.x2,wall.y2);ctx.lineWidth=Math.max(4,Math.min(6,(wall.thickness||.1)*v.scale));ctx.beginPath();ctx.moveTo(ax,ay);ctx.lineTo(bx,by);ctx.stroke();}ctx.lineCap='butt';
+  ctx.lineCap='round';for(const wall of layout.walls||[]){const sel=selected===wall,[ax,ay]=point(wall.x1,wall.y1),[bx,by]=point(wall.x2,wall.y2);ctx.strokeStyle=sel?'#ffd700':'#506e87';ctx.lineWidth=Math.max(4,Math.min(6,(wall.thickness||.1)*v.scale))+(sel?2:0);ctx.beginPath();ctx.moveTo(ax,ay);ctx.lineTo(bx,by);ctx.stroke();if(sel){ctx.fillStyle='#ffd700';ctx.strokeStyle='#17232f';ctx.lineWidth=1;for(const [hx,hy] of [[ax,ay],[bx,by]]){ctx.fillRect(hx-5,hy-5,10,10);ctx.strokeRect(hx-5,hy-5,10,10);}}}ctx.lineCap='butt';
   for(const f of layout.furniture){const [x,y]=point(f.x,f.y),fw=f.width*v.scale,fh=f.depth*v.scale;ctx.fillStyle=f.type==='window'?'#8dd9ee99':'#283b4be0';ctx.strokeStyle=selected===f?'#ffd700':f.is_human_presence_zone?'#70c9b7':'#7f95a7';ctx.lineWidth=selected===f?3:1;ctx.beginPath();ctx.roundRect(x,y,fw,fh,Math.min(9,fw/3,fh/3));ctx.fill();ctx.stroke();if(selected===f){ctx.strokeStyle='#17232f';ctx.lineWidth=1;ctx.beginPath();ctx.roundRect(x-3,y-3,fw+6,fh+6,Math.min(11,fw/3+3,fh/3+3));ctx.stroke();}if(f.type==='sofa'){ctx.strokeRect(x+5,y+5,Math.max(1,fw-10),Math.max(1,fh/3));}text(f.name,x+7,y+Math.min(fh-5,fh/2+5));}
   if(snapshot&&$('airflow').checked){
     const offsets={horizontal:0,upper:-18,lower:28,auto:Math.sin(time/1800)*20};
@@ -170,7 +170,7 @@ function renderIso(time){
   for(const [lv,z] of Object.entries(HEIGHT_PRESETS)){const [lx,ly]=iso(0,D,z);text(`${LEVEL_JA[lv]} ${z}m`,lx+6,ly-3,'#7fb0cf',10);}
   {const [wx,wy]=iso(W/2,D),[dx,dy]=iso(W,D/2);text(`幅 ${W} m`,wx-60,wy+22,'#91a6b9');text(`奥行 ${D} m`,dx+8,dy+22,'#91a6b9');}
   // 間仕切り壁（床の線＋半透明の立ち上がり）
-  for(const wall of layout.walls||[]){const a=iso(wall.x1,wall.y1),b=iso(wall.x2,wall.y2),c=iso(wall.x2,wall.y2,WALL_H),d=iso(wall.x1,wall.y1,WALL_H);isoPath([a,b,c,d]);ctx.fillStyle='#506e8726';ctx.fill();ctx.strokeStyle='#506e87';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke();}
+  for(const wall of layout.walls||[]){const a=iso(wall.x1,wall.y1),b=iso(wall.x2,wall.y2),c=iso(wall.x2,wall.y2,WALL_H),d=iso(wall.x1,wall.y1,WALL_H);isoPath([a,b,c,d]);ctx.fillStyle='#506e8726';ctx.fill();ctx.strokeStyle=selected===wall?'#ffd700':'#506e87';ctx.lineWidth=selected===wall?4:3;ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke();}
   // 家具（奥から順に）
   for(const fu of [...layout.furniture].sort((a,b)=>(a.x+a.width/2+a.y+a.depth/2)-(b.x+b.width/2+b.y+b.depth/2))){
     const s=furnSpec(fu),sel=selected===fu,opt={stroke:sel?'#ffd700':fu.is_human_presence_zone?'#70c9b7':'#0b141c',lw:sel?2.5:1},foot=rectFoot(fu.x,fu.y,fu.width,fu.depth);
@@ -208,12 +208,15 @@ function renderIso(time){
 }
 // 画面座標 → 高さ z の水平面上の位置（2D では床面と同じ）
 function locationOf(event,z=0){const rect=canvas.getBoundingClientRect(),sx=event.clientX-rect.left,sy=event.clientY-rect.top;if(viewMode==='iso')return isoInverse(sx,sy,z);return {x:(sx-viewport.x)/viewport.scale,y:(sy-viewport.y)/viewport.scale};}
+function pxSegDist(px,py,ax,ay,bx,by){const dx=bx-ax,dy=by-ay,l=dx*dx+dy*dy,t=l?Math.max(0,Math.min(1,((px-ax)*dx+(py-ay)*dy)/l)):0;return Math.hypot(px-(ax+t*dx),py-(ay+t*dy));}
+const segDist=(x,y,w)=>pxSegDist(x,y,w.x1,w.y1,w.x2,w.y2);
+const isWall=item=>!!item&&(layout.walls||[]).includes(item);
 const inRect=(p,x,y,w,d)=>p.x>=x&&p.x<=x+w&&p.y>=y&&p.y<=y+d;
 // クリック位置の対象を探す。z はドラッグで動かす水平面の高さ（掴んだ点がカーソルに追従する）
 function pick(e){
   const rooms=[...(layout.rooms||[])].reverse();
   if(viewMode!=='iso'){const p=locationOf(e),radius=18/viewport.scale;
-    const item=[...layout.devices].reverse().find(d=>Math.hypot(d.x-p.x,d.y-p.y)<radius)||[...layout.furniture].reverse().find(f=>inRect(p,f.x,f.y,f.width,f.depth))||rooms.find(r=>inRect(p,r.x,r.y,r.width,r.depth));
+    const item=[...layout.devices].reverse().find(d=>Math.hypot(d.x-p.x,d.y-p.y)<radius)||[...(layout.walls||[])].reverse().find(w=>segDist(p.x,p.y,w)<Math.max(8/viewport.scale,(w.thickness||.1)/2))||[...layout.furniture].reverse().find(f=>inRect(p,f.x,f.y,f.width,f.depth))||rooms.find(r=>inRect(p,r.x,r.y,r.width,r.depth));
     return {item,p,z:0};}
   const rect=canvas.getBoundingClientRect(),sx=e.clientX-rect.left,sy=e.clientY-rect.top;
   for(const d of [...layout.devices].sort((a,b)=>(b.x+b.y)-(a.x+a.y))){const [z0,z1]=bodyRange(d),zc=(z0+z1)/2,[bx,by]=iso(d.x,d.y,zc),[fx,fy]=iso(d.x,d.y,0);
@@ -221,6 +224,7 @@ function pick(e){
     if(Math.hypot(sx-fx,sy-fy)<12)return {item:d,p:isoInverse(sx,sy,0),z:0};}
   for(const f of [...layout.furniture].sort((a,b)=>(b.x+b.width/2+b.y+b.depth/2)-(a.x+a.width/2+a.y+a.depth/2))){const s=furnSpec(f);
     for(const z of [s.h,(s.z0+s.h)/2,s.z0,0]){const q=isoInverse(sx,sy,z);if(inRect(q,f.x,f.y,f.width,f.depth))return {item:f,p:q,z};}}
+  for(const w of [...(layout.walls||[])].reverse()){const [ax,ay]=iso(w.x1,w.y1,0),[bx,by]=iso(w.x2,w.y2,0),[cx,cy]=iso(w.x1,w.y1,WALL_H/2),[dx,dy]=iso(w.x2,w.y2,WALL_H/2);if(pxSegDist(sx,sy,ax,ay,bx,by)<8||pxSegDist(sx,sy,cx,cy,dx,dy)<8)return {item:w,p:isoInverse(sx,sy,0),z:0};}
   const p=isoInverse(sx,sy,0);return {item:rooms.find(r=>inRect(p,r.x,r.y,r.width,r.depth)),p,z:0};
 }
 function selectItem(item){selected=item;if(!item){$('selection').hidden=true;return;}if(item.type==='sharp_aircon')syncAirconSelect(item);showSelection();}
@@ -232,17 +236,21 @@ function handleAt(p){if(!isRoomItem(selected))return null;const rad=HANDLE_PX/px
 const inRoom=(r,x,y,w=0,d=0)=>x>=r.x-1e-9&&y>=r.y-1e-9&&x+w<=r.x+r.width+1e-9&&y+d<=r.y+r.depth+1e-9;
 canvas.addEventListener('pointerdown',e=>{
   if(!viewport||!layout)return;
+  if(isWall(selected)&&viewMode!=='iso'){const p0=locationOf(e),rad=HANDLE_PX/pxPerMeter(),w=selected,e1=Math.hypot(p0.x-w.x1,p0.y-w.y1),e2=Math.hypot(p0.x-w.x2,p0.y-w.y2);if(Math.min(e1,e2)<=rad){dragging={id:e.pointerId,item:w,mode:'wallend',end:e1<=e2?1:2,z:0};canvas.setPointerCapture(e.pointerId);return;}}
   const corner=handleAt(locationOf(e));
   if(corner){const r=selected;dragging={id:e.pointerId,item:r,mode:'resize',corner,right:r.x+r.width,bottom:r.y+r.depth,z:0};canvas.setPointerCapture(e.pointerId);return;}
   const {item:hit,p,z}=pick(e);
-  if(!hit){selectItem(null);return;}selected=hit;if(hit.type==='sharp_aircon')syncAirconSelect(hit);dragging={id:e.pointerId,dx:p.x-hit.x,dy:p.y-hit.y,item:hit,mode:'move',z};
+  if(!hit){selectItem(null);return;}selected=hit;if(hit.type==='sharp_aircon')syncAirconSelect(hit);if(isWall(hit)){dragging={id:e.pointerId,item:hit,mode:'wall',px:p.x,py:p.y,o:{...hit},z:0};canvas.setPointerCapture(e.pointerId);showSelection();return;}
+  dragging={id:e.pointerId,dx:p.x-hit.x,dy:p.y-hit.y,item:hit,mode:'move',z};
   if(isRoomItem(hit)){dragging.sx=hit.x;dragging.sy=hit.y;dragging.children=[...layout.devices.filter(d=>inRoom(hit,d.x,d.y)),...layout.furniture.filter(f=>inRoom(hit,f.x,f.y,f.width,f.depth))].map(c=>({c,x:c.x,y:c.y}));}
   canvas.setPointerCapture(e.pointerId);showSelection();
 });
 canvas.addEventListener('pointermove',e=>{
   if(!viewport||!layout)return;const p=locationOf(e,dragging?.z||0);
-  if(!dragging){const c=handleAt(p);canvas.style.cursor=c?(c==='nw'||c==='se'?'nwse-resize':'nesw-resize'):(isRoomItem(selected)&&inRoom(selected,p.x,p.y)?'move':'');return;}
+  if(!dragging){if(isWall(selected)){const rad=HANDLE_PX/pxPerMeter(),w=selected;canvas.style.cursor=Math.min(Math.hypot(p.x-w.x1,p.y-w.y1),Math.hypot(p.x-w.x2,p.y-w.y2))<=rad?'crosshair':segDist(p.x,p.y,w)<Math.max(8/viewport.scale,(w.thickness||.1)/2)?'move':'';return;}const c=handleAt(p);canvas.style.cursor=c?(c==='nw'||c==='se'?'nwse-resize':'nesw-resize'):(isRoomItem(selected)&&inRoom(selected,p.x,p.y)?'move':'');return;}
   if(e.pointerId!==dragging.id)return;const d=dragging.item,f=floorOf(),r1=v=>Math.round(v*10)/10;
+  if(dragging.mode==='wallend'){const cl=(v,m)=>Math.max(0,Math.min(m,v)),k=dragging.end;d['x'+k]=r1(cl(p.x,f.width_meters));d['y'+k]=r1(cl(p.y,f.depth_meters));markDirty();return;}
+  if(dragging.mode==='wall'){const o=dragging.o;let ddx=r1(p.x-dragging.px),ddy=r1(p.y-dragging.py);ddx=Math.max(-Math.min(o.x1,o.x2),Math.min(f.width_meters-Math.max(o.x1,o.x2),ddx));ddy=Math.max(-Math.min(o.y1,o.y2),Math.min(f.depth_meters-Math.max(o.y1,o.y2),ddy));d.x1=r1(o.x1+ddx);d.x2=r1(o.x2+ddx);d.y1=r1(o.y1+ddy);d.y2=r1(o.y2+ddy);markDirty();return;}
   if(dragging.mode==='resize'){const c=dragging.corner;
     if(c==='se'||c==='ne'){d.width=r1(Math.max(MIN_ROOM,Math.min(f.width_meters-d.x,p.x-d.x)));}else{const nx=r1(Math.max(0,Math.min(dragging.right-MIN_ROOM,p.x)));d.x=nx;d.width=r1(dragging.right-nx);}
     if(c==='se'||c==='sw'){d.depth=r1(Math.max(MIN_ROOM,Math.min(f.depth_meters-d.y,p.y-d.y)));}else{const ny=r1(Math.max(0,Math.min(dragging.bottom-MIN_ROOM,p.y)));d.y=ny;d.depth=r1(dragging.bottom-ny);}
@@ -254,7 +262,9 @@ canvas.addEventListener('pointermove',e=>{
 function stopDrag(){if(dragging){dragging=null;showSelection();}}
 canvas.addEventListener('pointerup',stopDrag);canvas.addEventListener('pointercancel',stopDrag);canvas.addEventListener('lostpointercapture',stopDrag);
 const isRoomItem=item=>!!item&&(layout.rooms||[]).includes(item);
-function showSelection(){if(!selected)return;$('selection').hidden=false;$('selected-title').textContent=selected.name;$('item-name').value=selected.name;$('item-x').value=selected.x;$('item-y').value=selected.y;const isRoom=isRoomItem(selected),furniture='width'in selected;$('furniture-fields').hidden=!furniture;$('furniture-flags').hidden=isRoom;$('room-fields').hidden=!isRoom;$('device-fields').hidden=furniture;
+function showSelection(){if(!selected)return;$('selection').hidden=false;const wl=isWall(selected);$('common-fields').hidden=wl;$('apply-item').hidden=wl;$('wall-fields').hidden=!wl;
+  if(wl){$('furniture-fields').hidden=true;$('room-fields').hidden=true;$('device-fields').hidden=true;$('selected-title').textContent='壁を選択中';$('wall-thickness').value=selected.thickness??.1;$('wall-length').textContent=`長さ ${Math.hypot(selected.x2-selected.x1,selected.y2-selected.y1).toFixed(1)} m`;return;}
+$('selected-title').textContent=selected.name;$('item-name').value=selected.name;$('item-x').value=selected.x;$('item-y').value=selected.y;const isRoom=isRoomItem(selected),furniture='width'in selected;$('furniture-fields').hidden=!furniture;$('furniture-flags').hidden=isRoom;$('room-fields').hidden=!isRoom;$('device-fields').hidden=furniture;
   if(isRoom){$('item-width').value=selected.width;$('item-depth').value=selected.depth;$('item-zone').value=selected.zone||'';}
   else if(furniture){$('item-width').value=selected.width;$('item-depth').value=selected.depth;$('human-zone').checked=selected.is_human_presence_zone;$('solar-zone').checked=selected.has_solar_radiation;}
   else{$('item-height').value=selected.height_level;const hm=devH(selected);$('item-height-m').value=hm;$('item-height-range').value=hm;$('item-angle').value=selected.blow_direction_deg??90;$('primary-human').checked=selected.is_primary_human_point;$('device-zone').value=selected.zone||'';}
@@ -281,12 +291,16 @@ $('delete-room').onclick=()=>{
 $('resize-room').onclick=()=>{const w=Number($('room-width').value),d=Number($('room-depth').value);if(!Number.isFinite(w)||!Number.isFinite(d)||w<1||d<1||w>50||d>50)return notice('部屋サイズは1〜50mで指定してください',true);{const rs=layout.rooms||[],ws=layout.walls||[];const mw=Math.max(0,...rs.map(r=>r.x+r.width),...ws.flatMap(k=>[k.x1,k.x2])),md=Math.max(0,...rs.map(r=>r.y+r.depth),...ws.flatMap(k=>[k.y1,k.y2]));if(rs.some(r=>r.x+r.width>w||r.y+r.depth>d)||ws.some(k=>k.x1>w||k.x2>w||k.y1>d||k.y2>d))return notice(`部屋や壁が収まるサイズ（最小 ${Math.ceil(mw*10)/10}m × ${Math.ceil(md*10)/10}m）を指定してください`,true);}const f=floorOf();f.width_meters=w;f.depth_meters=d;layout.room.width_meters=w;layout.room.depth_meters=d;if(layout.rooms?.length===1)Object.assign(layout.rooms[0],{x:0,y:0,width:w,depth:d});[...layout.furniture,...layout.devices].forEach(clampItem);resize();markDirty();};
 $('add-furniture').onclick=()=>{if(!layout)return;const type=$('furniture-type'),item={id:`furniture_${Date.now()}`,type:type.value,name:type.selectedOptions[0].textContent,x:1,y:1,width:1.2,depth:.8,is_human_presence_zone:false,has_solar_radiation:false};layout.furniture.push(item);clampItem(item);selected=item;showSelection();markDirty();};
 $('add-room').onclick=()=>{if(!layout)return;layout.rooms=layout.rooms||[];let n=layout.rooms.length+1;while(layout.rooms.some(r=>r.id===`room_${n}`))n++;const room={id:`room_${n}`,name:`部屋${n}`,x:0,y:0,width:4,depth:4,zone:`room_${n}`};layout.rooms.push(room);clampItem(room);selected=room;showSelection();markDirty();};
+$('add-wall').onclick=()=>{if(!layout)return;layout.walls=layout.walls||[];const f=floorOf(),len=Math.min(2,f.width_meters),x1=Math.round(Math.max(0,(f.width_meters-len)/2)*10)/10,y=Math.round(f.depth_meters/2*10)/10;const wall={id:`wall_${Date.now()}`,x1,y1:y,x2:Math.round((x1+len)*10)/10,y2:y,thickness:.12};layout.walls.push(wall);selected=wall;showSelection();markDirty();};
+$('wall-thickness').addEventListener('input',e=>{if(!isWall(selected))return;const n=Number(e.target.value);if(e.target.value.trim()!==''&&n>=.02&&n<=1){selected.thickness=n;markDirty();}});
+$('delete-wall').onclick=()=>{if(!isWall(selected))return;if(!confirm('選択中の壁を削除しますか？'))return;layout.walls=layout.walls.filter(w=>w!==selected);selected=null;$('selection').hidden=true;markDirty();notice('壁を削除しました');};
 $('delete-furniture').onclick=()=>{const i=layout.furniture.indexOf(selected);if(i<0)return;layout.furniture.splice(i,1);selected=null;$('selection').hidden=true;markDirty();notice('家具を削除しました');};
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){selected=null;$('selection').hidden=true;return;}
   if((e.key==='Delete'||e.key==='Backspace')&&selected&&!['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)){
     if(layout.furniture.includes(selected)){e.preventDefault();$('delete-furniture').click();}
     else if(isRoomItem(selected)){e.preventDefault();$('delete-room').click();}
+    else if(isWall(selected)){e.preventDefault();$('delete-wall').click();}
   }
 });
 $('selection').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT'&&e.target.type!=='checkbox'){e.preventDefault();$('apply-item').click();}});
