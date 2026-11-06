@@ -1,6 +1,7 @@
 [project]
 name = "sharp-aircon-controller"
 version = "0.1.0"
+license = { text = "All rights reserved" }
 description = "SHARPエアコン自動運転を複数IoTセンサーとGemini AIで最適化するソフトウェア・MCPサーバー"
 readme = "README.md"
 requires-python = ">=3.10"
