@@ -77,6 +77,50 @@ def test_timeout_retries():
     assert sock.sendto.call_count == 3
 
 
+@pytest.mark.parametrize("mode,volume,expected_mode,expected_volume", [
+    (0x40, 0x31, "other", "silent"),
+    (0x40, 0x32, "other", "low"),
+    (0x40, 0x33, "other", "med"),
+    (0x40, 0x34, "other", "med"),
+    (0x40, 0x35, "other", "high"),
+    (0x40, 0x36, "other", "high"),
+    (0x40, 0x37, "other", "high"),
+    (0x40, 0x38, "other", "high"),
+    (0xFF, 0x38, "other", "high"),
+    (0x42, 0xFF, "cool", "auto"),
+    (0xFF, 0xFF, "other", "auto"),
+])
+def test_sharp_aircon_modes_and_volume_levels(mode, volume, expected_mode, expected_volume):
+    # Values reported by AC-R56ATC / AC-R22AW, including unsupported A4 and BE.
+    packet = encode_packet(1, SEOJ, 0x52, {
+        0x80: b"\x30", 0xB0: bytes([mode]), 0xB3: b"\x19",
+        0xA0: bytes([volume]), 0xA4: b"", 0xBB: b"\x18", 0xBE: b"\x7e",
+    }, seoj=AIRCON)
+    cf = encode_packet(2, SEOJ, 0x52, {0xCF: b""}, seoj=AIRCON)
+    sock = udp_socket([(packet, ("192.0.2.1", 3610)), (cf, ("192.0.2.1", 3610))])
+    with patch("socket.socket", return_value=sock):
+        state = EchonetClient().get_aircon_state("192.0.2.1")
+    assert state.is_on
+    assert (state.operation_mode, state.air_volume) == (expected_mode, expected_volume)
+    assert (state.target_temperature, state.internal_temperature) == (25, 24)
+    assert (state.air_direction, state.outdoor_temperature) == (None, None)
+
+
+@pytest.mark.parametrize("volume,code", [("auto", 0x41), ("silent", 0x31),
+    ("low", 0x32), ("med", 0x33), ("high", 0x35)])
+def test_set_other_mode_and_representative_volume(volume, code):
+    client = EchonetClient()
+    client._request = MagicMock(return_value={0xB0: b"", 0xA0: b""})
+    assert client.set_aircon_state("192.0.2.1", mode="other", volume=volume)
+    assert client._request.call_args.args[3] == {0xB0: b"\x40", 0xA0: bytes([code])}
+
+
+def test_purifier_unknown_volume_falls_back_to_auto():
+    client = EchonetClient()
+    client._request = MagicMock(return_value={0x80: b"0", 0xA0: b"\xff"})
+    assert client.get_air_purifier_state("192.0.2.1").air_volume == "auto"
+
+
 def test_set_ack_and_payload():
     response = encode_packet(1, SEOJ, 0x71, {0x80: b"", 0xB3: b""}, seoj=AIRCON)
     sock = udp_socket([(response, ("192.0.2.1", 3610))])

@@ -16,8 +16,11 @@ PURIFIER_MODES = {name: bytes.fromhex("01010000" + code + "00" * 22)
 HUMIDIFICATION = {"on": bytes.fromhex("000900000000000000000000000000FF0000000000000000000000"),
                   "off": bytes.fromhex("000900000000000000000000000000000000000000000000000000")}
 NODE_PROFILE = bytes.fromhex("0ef001")
-MODES = {"auto": 0x41, "cool": 0x42, "heat": 0x43, "dry": 0x44, "fan": 0x45}
+MODES = {"other": 0x40, "auto": 0x41, "cool": 0x42, "heat": 0x43, "dry": 0x44, "fan": 0x45}
 VOLUMES = {"auto": 0x41, "silent": 0x31, "low": 0x32, "med": 0x33, "high": 0x35}
+# Reading supports all eight levels; writing keeps the existing representative codes.
+VOLUME_LEVELS = dict(zip(range(0x31, 0x39),
+                         ("silent", "low", "med", "med", "high", "high", "high", "high")))
 DIRECTIONS = {"auto": 0x41, "horizontal": 0x42, "lower": 0x43}
 
 
@@ -56,7 +59,7 @@ def decode_packet(data):
                 esv=data[10], properties=properties)
 
 
-def _value(properties, epc, mapping=None, optional=False, signed=False):
+def _value(properties, epc, mapping=None, optional=False, signed=False, default=None):
     data = properties.get(epc, b"")
     if len(data) != 1:
         if optional:
@@ -68,7 +71,14 @@ def _value(properties, epc, mapping=None, optional=False, signed=False):
             return None
         raise ValueError("Unavailable temperature")
     if mapping is not None:
-        return {v: k for k, v in mapping.items()}[value]
+        codes = {v: k for k, v in mapping.items()}
+        if mapping is VOLUMES:
+            codes.update(VOLUME_LEVELS)
+        if value in codes:
+            return codes[value]
+        if default is not None or optional:
+            return default
+        raise ValueError(f"Unknown property {epc:02x} value: {value:02x}")
     return value
 
 
@@ -182,9 +192,9 @@ class EchonetClient:
         except (ValueError, OSError):
             cf = None
         target = _value(p, 0xB3, optional=True)
-        return AirconState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xB0, MODES),
+        return AirconState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xB0, MODES, default="other"),
                            target if target is not None and 0 <= target <= 50 else None,
-                           _value(p, 0xA0, VOLUMES), _value(p, 0xA4, DIRECTIONS, optional=True),
+                           _value(p, 0xA0, VOLUMES, default="auto"), _value(p, 0xA4, DIRECTIONS, optional=True),
                            _value(p, 0xBB, signed=True), _value(p, 0xBE, signed=True, optional=True), ip,
                            plasmacluster={b"\x41": True, b"\x42": False}.get(cf))
 
@@ -252,7 +262,7 @@ class EchonetClient:
             illuminance = {0: "bright", 1: "dark"}.get(data[F1_ILLUMINANCE_OFFSET])
             value = data[F1_PM25_OFFSET]
             pm25 = value if 0 <= value <= 255 else None
-        return AirPurifierState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xA0, VOLUMES),
+        return AirPurifierState(_value(p, 0x80, {True: 0x30, False: 0x31}), _value(p, 0xA0, VOLUMES, default="auto"),
             temperature, humidity,
             _value(p, 0xC1, {"dirty": 0x41, "clean": 0x42}, optional=True) or "clean", ip, illuminance=illuminance, pm25=pm25,
             humidifying={HUMIDIFICATION["on"]: True, HUMIDIFICATION["off"]: False}.get(p.get(0xF3)))
