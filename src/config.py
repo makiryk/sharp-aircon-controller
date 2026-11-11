@@ -17,7 +17,7 @@ class Settings(BaseModel):
     sharp_aircon_ip: str = os.getenv("SHARP_AIRCON_IP", "")
     sharp_air_purifier_ip: str = os.getenv("SHARP_AIR_PURIFIER_IP", "")
     
-    web_host: str = os.getenv("WEB_HOST", "0.0.0.0")
+    web_host: str = os.getenv("WEB_HOST", "127.0.0.1")
     web_port: int = int(os.getenv("WEB_PORT", "8000"))
     min_change_interval_seconds: int = int(os.getenv("MIN_CHANGE_INTERVAL_SECONDS", "2400"))
     # 運転モード（冷房/暖房/除湿/送風）変更と電源ON/OFFの最小バッファ間隔
