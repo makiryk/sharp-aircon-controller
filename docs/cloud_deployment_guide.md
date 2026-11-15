@@ -45,7 +45,7 @@ Tailscale のサブネットルーター（自宅の常時稼働機で `--advert
 1. リポジトリは private なので、VM に GitHub の認証情報を置かず、手元から送る: `git archive HEAD` の tar を scp して展開する。
 2. `.env`（`.env.example` を参照）: `GEMINI_API_KEY`、`GEMINI_MODEL`、`SWITCHBOT_TOKEN`、`SWITCHBOT_SECRET`。権限は 600。
 3. `data/layout.json`: 機器ごとに `ip_address`（エアコン・空清）か `device_id`（SwitchBot）と、部屋を表す `zone` を書く。各エアコンは同じ `zone` のセンサーで判断する。
-4. `sudo docker compose up -d --build`。Web UI と自動運転（`AUTO_TUNE_INTERVAL_MINUTES`、既定 10 分）が 1 プロセスで起動する。
+4. `sudo docker compose up -d --build`。Web UI と自動運転（`AUTO_TUNE_INTERVAL_MINUTES`、既定 30 分。就寝時間帯は `SLEEP_AUTO_TUNE_INTERVAL_MINUTES`、既定 60 分）が 1 プロセスで起動する。
 
 ### 2.4 IPsec（自宅の RTX ⇔ VM）
 - VM 側: `deploy/strongswan/home.conf.tmpl` の `@@...@@` を埋めて `/etc/swanctl/conf.d/home.conf` に置き、`swanctl --load-all`。PSK は `deploy/secrets/`（git の管理外）に置く。
@@ -73,8 +73,8 @@ Tailscale のサブネットルーター（自宅の常時稼働機で `--advert
 - 画面の状態は 60 秒ごとに更新する（SwitchBot API の 1 日 10,000 回の上限を守るため）。
 
 ### 3.2 外部 API の無料枠
-- Gemini: `gemini-3.5-flash-lite` は 1 日 500 回（エアコン 2 台×10 分で約 288 回）。上限に達すると、その日は内蔵のルールで判断する。請求先のないプロジェクトのキーなので課金はされない。
-- SwitchBot: 1 日 10,000 回。自動運転（ハブ 2 台×10 分）と画面（60 秒ごと）で合わせて 3,000 回程度。
+- Gemini: `gemini-3.5-flash-lite` は 1 日 500 回（エアコン 2 台×30 分で約 96 回。就寝時間帯は 60 分間隔なのでさらに少ない）。上限に達すると、その日は内蔵のルールで判断する。請求先のないプロジェクトのキーなので課金はされない。
+- SwitchBot: 1 日 10,000 回。自動運転（ハブ 2 台×30 分で約 96 回）と画面（60 秒ごと）で合わせて 3,000 回未満。
 
 ### 3.3 機器について分かっていること（2026-10-31 実測）
 - SHARP の機器は、要求の送信元ポートではなく **UDP 3610 番に応答を返す**。クライアントは 3610 番を使って送受信する（同じホストで 3610 を使う別のプログラムと併用しない）。

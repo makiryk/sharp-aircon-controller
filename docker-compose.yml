@@ -5,8 +5,8 @@ services:
       dockerfile: Dockerfile
     container_name: sharp-aircon-controller
     restart: always
-    # TailscaleのSubnet Router経由で宅内LAN (192.168.x.x) のECHONET Lite (UDP) に直接疎通させるため、
-    # hostネットワークモードを推奨。ブリッジモードの場合は ports を利用可能。
+    # VM と自宅 LAN をつなぐ IPsec（ヤマハ RTX）経由で、宅内のエアコンへ ECHONET Lite（UDP 3610）を直接送るため、
+    # host ネットワークモードを使う（docs/cloud_deployment_guide.md）。
     network_mode: host
     environment:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
