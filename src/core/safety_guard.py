@@ -78,7 +78,9 @@ class SafetyGuard:
                 setattr(command, field, None)
         if command.air_purifier_airflow == "keep":
             command.air_purifier_airflow = None
-        if not force and target is not None and current is not None and abs(target - current) <= self.deadband_temp:
+        # A setting that comes with a mode switch belongs to the new mode, so the deadband does not apply.
+        if (not force and target is not None and current is not None and command.mode is None
+                and abs(target - current) <= self.deadband_temp):
             command.target_temperature = None
         if not any(v is not None for v in command.model_dump().values()):
             result.should_change = False
@@ -92,6 +94,8 @@ class SafetyGuard:
                 command.mode is not None or command.power is not None):
             elapsed = (datetime.now(last_mode_change_time.tzinfo) - last_mode_change_time).total_seconds()
             if elapsed < self.min_mode_change_interval_seconds:
+                if command.mode is not None:
+                    command.target_temperature = None  # chosen for the mode that is now on hold
                 command.mode = command.power = None
                 result.reasoning += "。運転モード/電源の切り替え待機中（安定化バッファ）"
                 if not any(v is not None for v in command.model_dump().values()):

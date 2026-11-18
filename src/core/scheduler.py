@@ -157,7 +157,9 @@ class AutoAirconController:
         if not force and self._recently_changed(key):
             self._drop(decision, aircon_fields, "チャタリング防止インターバル待機中")
         if not force and self._mode_recently_changed(key):
-            self._drop(decision, ("mode", "power"), "運転モード/電源の切り替え待機中（安定化バッファ）")
+            # A setting that came with a mode switch belongs to that mode; drop it together with the mode.
+            fields = ("mode", "power", "target_temperature") if decision.commands.mode is not None else ("mode", "power")
+            self._drop(decision, fields, "運転モード/電源の切り替え待機中（安定化バッファ）")
         if snapshot.aircon.stale:
             self._drop(decision, aircon_fields, "エアコンの最新状態を取得できないため操作しません")
         purifier = snapshot.air_purifier
@@ -237,24 +239,43 @@ class AutoAirconController:
     def _apply_season_guard(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot,
                             user_feedback, key: str, force: bool):
         """In the cold season never start cooling/drying, and bring a unit left cooling back to heating."""
+        command, aircon = decision.commands, snapshot.aircon
+        # Gemini must answer every field and may say "keep"; treat it as "no change" before judging.
+        for field in ("power", "mode", "air_volume", "air_direction"):
+            if getattr(command, field) == "keep":
+                setattr(command, field, None)
         if not is_cold_season(snapshot):
             return
-        command, aircon = decision.commands, snapshot.aircon
-        if command.mode in ("cool", "dry"):
+        cooling_now = aircon.operation_mode in ("cool", "dry")
+        rejected = command.mode in ("cool", "dry")
+        if rejected:
             command.mode = None
-            command.target_temperature = None  # the setting was meant for the rejected mode
+            # The setting and airflow were chosen for the rejected mode.
+            command.target_temperature = command.air_volume = command.air_direction = None
             decision.reasoning += "。寒い季節のため冷房・除湿への切り替えは行いません"
+        if command.power == "on" and not aircon.is_on and command.mode is None and (rejected or cooling_now):
+            command.power = None  # would start the unit in its last cooling/drying mode
+            decision.reasoning += "。寒い季節のため冷房・除湿での起動は行いません"
         feedback = (user_feedback if isinstance(user_feedback, dict)
                     else user_feedback.model_dump() if user_feedback is not None else {})
-        feels_cold = feedback.get("feeling") == "cold" or "寒" in (feedback.get("comment") or "")
+        feeling, comment = feedback.get("feeling"), feedback.get("comment") or ""
+        feels_cold = feeling == "cold" or (feeling in (None, "clear")
+                                           and ("寒い" in comment or "cold" in comment.lower()))
         t = snapshot.human_zone_temp
         room_cold = math.isfinite(t) and 0 < t < settings.winter_heat_below_temp
         if (aircon.is_on and not aircon.stale and command.power != "off" and command.mode is None
-                and aircon.operation_mode in ("cool", "dry") and (feels_cold or room_cold)
+                and cooling_now and (feels_cold or room_cold)
                 and (force or not self._mode_recently_changed(key))):
             command.mode = "heat"
             command.target_temperature = settings.winter_heat_target_temp + (1 if feels_cold else 0)
-            decision.reasoning += "。寒い季節に冷房・除湿で運転していたため暖房へ切り替えます"
+            if aircon.air_direction is not None:
+                baby = snapshot.household is not None and snapshot.household.has_baby
+                command.air_direction = "horizontal" if baby else "lower"
+            message = f"寒い季節に冷房・除湿で運転していたため、暖房{command.target_temperature}℃へ切り替えます"
+            decision.reasoning += f"。{message}"
+            decision.user_message_ja = message
+        elif rejected:
+            decision.user_message_ja = "寒い季節のため冷房・除湿には切り替えず、現在の運転を続けます"
         decision.should_change = any(v is not None for v in command.model_dump().values())
 
     def _log_decision(self, snapshot: ClimateSpatialSnapshot, decision: AIControlDecision, key: str,
@@ -263,6 +284,16 @@ class AutoAirconController:
         path = settings.decision_log_path
         if not path:
             return
+        try:  # a logging failure must never stop control (nor hide the original error)
+            self._append_decision(Path(path), snapshot, decision, key, force, dry_run, user_feedback, written, error)
+        except Exception as exc:
+            logger.warning("判断ログを書けませんでした: %s", exc)
+
+    @staticmethod
+    def _append_decision(file: Path, snapshot, decision, key, force, dry_run, user_feedback, written, error):
+        def num(value):
+            return round(value, 1) if isinstance(value, (int, float)) and math.isfinite(value) else None
+
         aircon, weather = snapshot.aircon, snapshot.outdoor_weather
         feedback = (user_feedback if isinstance(user_feedback, dict)
                     else user_feedback.model_dump() if user_feedback is not None else {})
@@ -270,27 +301,25 @@ class AutoAirconController:
             "ts": datetime.now(JST).isoformat(timespec="seconds"), "device": key, "zone": snapshot.zone,
             "season": "cold" if is_cold_season(snapshot) else "warm", "source": decision.source,
             "force": force, "dry_run": dry_run, "feeling": feedback.get("feeling"),
-            "state": {"is_on": aircon.is_on, "mode": aircon.operation_mode, "target": aircon.target_temperature,
+            "state": {"is_on": aircon.is_on, "mode": aircon.operation_mode, "target": num(aircon.target_temperature),
                       "volume": aircon.air_volume, "stale": aircon.stale},
-            "room": {"temp": round(snapshot.human_zone_temp, 1), "humidity": round(snapshot.human_zone_humidity, 1),
-                     "di": snapshot.human_zone_di},
-            "outdoor": {"temp": weather.temperature if weather else snapshot.outdoor_temperature,
-                        "max": weather.temp_max if weather else None, "min": weather.temp_min if weather else None},
+            "room": {"temp": num(snapshot.human_zone_temp), "humidity": num(snapshot.human_zone_humidity),
+                     "di": num(snapshot.human_zone_di)},
+            "outdoor": {"temp": num(weather.temperature if weather else snapshot.outdoor_temperature),
+                        "max": num(weather.temp_max) if weather else None,
+                        "min": num(weather.temp_min) if weather else None},
             "should_change": decision.should_change,
             "commands": {k: v for k, v in decision.commands.model_dump().items() if v is not None},
             "written": written, "reasoning": decision.reasoning[:600],
         }
         if error:
             record["error"] = error[:300]
-        try:
-            file = Path(path)
-            file.parent.mkdir(parents=True, exist_ok=True)
-            if file.exists() and file.stat().st_size > settings.decision_log_max_bytes:
-                file.replace(file.with_name(file.name + ".1"))
-            with file.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-        except OSError as exc:
-            logger.warning("判断ログを書けませんでした: %s", exc)
+        line = json.dumps(record, ensure_ascii=False, default=str, allow_nan=False)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if file.exists() and file.stat().st_size > settings.decision_log_max_bytes:
+            file.replace(file.with_name(file.name + ".1"))
+        with file.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
 
     async def start_loop(self, interval_minutes=None, stop_event: Optional[asyncio.Event] = None):
         if interval_minutes is not None and (not math.isfinite(interval_minutes) or interval_minutes <= 0):

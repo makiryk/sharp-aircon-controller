@@ -51,7 +51,7 @@ async def test_winter_cooling_unit_switches_to_heat():
     _, result = await ctl.run_once()
     kwargs = ctl.echonet_client.set_aircon_state.call_args.kwargs
     assert (kwargs["mode"], kwargs["temp"]) == ("heat", settings.winter_heat_target_temp)  # not step-limited to 23
-    assert "暖房へ切り替えます" in result.reasoning
+    assert f"暖房{settings.winter_heat_target_temp}℃へ切り替えます" in result.reasoning
 
 
 async def test_winter_cold_feedback_heats_a_little_warmer():
@@ -116,3 +116,91 @@ async def test_decision_log_disabled_by_default(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "decision_log_path", "")
     await run_with(winter()).run_once()
     assert list(tmp_path.iterdir()) == []
+
+
+async def test_winter_keep_answer_still_returns_to_heat():
+    """Gemini must fill every field and may answer mode="keep"."""
+    ctl = run_with(winter(), decision(mode="keep", power="keep", target_temperature=25, air_volume="keep"))
+    await ctl.run_once()
+    kwargs = ctl.echonet_client.set_aircon_state.call_args.kwargs
+    assert (kwargs["mode"], kwargs["temp"]) == ("heat", settings.winter_heat_target_temp)
+
+
+@pytest.mark.parametrize("mode", ["cool", None, "keep"])
+async def test_winter_never_starts_a_stopped_unit_in_cooling(mode):
+    s = winter()
+    s.aircon.is_on = False
+    ctl = run_with(s, decision(power="on", mode=mode))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert result.commands.power is None
+
+
+async def test_winter_rejected_cooling_drops_its_airflow():
+    s = winter(temp=24, mode="heat", target=22)
+    s.aircon.air_direction = "lower"
+    ctl = run_with(s, decision(mode="cool", target_temperature=26, air_volume="low", air_direction="horizontal"))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert "冷房・除湿には切り替えず" in result.user_message_ja
+
+
+@pytest.mark.parametrize("baby,expected", [(False, "lower"), (True, "horizontal")])
+async def test_winter_heat_switch_sets_direction_and_message(baby, expected):
+    from src.domain.layout import HouseholdProfile
+    s = winter()
+    s.aircon.air_direction = "horizontal" if expected == "lower" else "auto"
+    s.household = HouseholdProfile(has_baby=baby)
+    ctl = run_with(s)
+    _, result = await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["direction"] == expected
+    assert "暖房" in result.user_message_ja
+
+
+async def test_mode_switch_setting_close_to_old_setting_is_kept():
+    """cool 22 → heat 22 (feels cold) must send 22, not leave the unit's remembered heat setting."""
+    ctl = run_with(winter(temp=23.5, target=22))
+    await ctl.run_once(user_feedback={"feeling": "cold"})
+    kwargs = ctl.echonet_client.set_aircon_state.call_args.kwargs
+    assert (kwargs["mode"], kwargs["temp"]) == ("heat", 22)
+
+
+async def test_mode_buffer_drops_the_setting_of_the_held_mode():
+    s = winter(temp=29, mode="heat", target=20, temp_max=31)  # warm season: heat → cool 27 is proposed
+    ctl = run_with(s, decision(mode="cool", target_temperature=27))
+    ctl.last_mode_change_times["127.0.0.1"] = datetime.now(timezone.utc) - timedelta(minutes=10)
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()  # no heat 24 jump from a cooling setting
+    assert result.commands.target_temperature is None
+
+
+def test_safety_guard_mode_buffer_drops_setting():
+    from src.core.safety_guard import SafetyGuard
+    s = winter(mode="heat", target=20)
+    result = SafetyGuard().filter_decision(decision(mode="cool", target_temperature=27), s.aircon, None,
+                                           last_mode_change_time=datetime.now(timezone.utc))
+    assert result.commands.mode is None and result.commands.target_temperature is None
+
+
+@pytest.mark.parametrize("comment,expected", [("寒い", "heat"), ("寒くない", None), ("寒暖差", None)])
+async def test_winter_comment_feedback(comment, expected):
+    ctl = run_with(winter(temp=24))  # not cold by temperature alone
+    _, result = await ctl.run_once(user_feedback={"comment": comment})
+    assert result.commands.mode == expected
+
+
+async def test_decision_log_survives_nan(monkeypatch, tmp_path):
+    path = tmp_path / "decisions.jsonl"
+    monkeypatch.setattr(settings, "decision_log_path", str(path))
+    s = winter()
+    s.human_zone_di = float("nan")
+    await run_with(s).run_once()
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["room"]["di"] is None
+
+
+async def test_decision_log_failure_does_not_stop_control(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "decision_log_path", str(tmp_path))  # a directory: open() fails
+    ctl = run_with(winter())
+    _, result = await ctl.run_once()
+    assert result.commands.mode == "heat"

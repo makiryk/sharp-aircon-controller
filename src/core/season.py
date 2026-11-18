@@ -8,7 +8,7 @@ COLD_MONTHS = (12, 1, 2)
 
 
 def _finite(value) -> bool:
-    return value is not None and isinstance(value, (int, float)) and math.isfinite(value)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def is_cold_season(snapshot, now: Optional[datetime] = None) -> bool:
@@ -16,9 +16,10 @@ def is_cold_season(snapshot, now: Optional[datetime] = None) -> bool:
     weather = getattr(snapshot, "outdoor_weather", None)
     if weather is not None and _finite(weather.temp_max):
         return weather.temp_max < settings.cold_season_max_temp
-    outdoor = weather.temperature if weather is not None else getattr(snapshot, "outdoor_temperature", None)
-    if _finite(outdoor):
-        return outdoor < settings.cold_season_outdoor_temp
+    for outdoor in (weather.temperature if weather is not None else None,
+                    getattr(snapshot, "outdoor_temperature", None)):
+        if _finite(outdoor):
+            return outdoor < settings.cold_season_outdoor_temp
     if now is None:
         from src.core import ai_engine  # lazy: ai_engine imports this module; share its (patchable) clock
         now = ai_engine.current_time_jst()
