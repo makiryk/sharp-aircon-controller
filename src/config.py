@@ -28,7 +28,17 @@ class Settings(BaseModel):
     sleep_min_change_interval_seconds: int = int(os.getenv("SLEEP_MIN_CHANGE_INTERVAL_SECONDS", "3600"))
     sleep_start_hour: int = int(os.getenv("SLEEP_START_HOUR", "23"))
     sleep_end_hour: int = int(os.getenv("SLEEP_END_HOUR", "6"))
-    
+    # 寒い季節の判定: 本日の最高気温がこれ未満（最高気温が取れなければ外気温が COLD_SEASON_OUTDOOR_TEMP 未満）。
+    # 寒い季節は自動制御で冷房・除湿へ切り替えず、冷房・除湿中に居住域が冷えていれば暖房へ戻す。
+    cold_season_max_temp: float = float(os.getenv("COLD_SEASON_MAX_TEMP", "20"))
+    cold_season_outdoor_temp: float = float(os.getenv("COLD_SEASON_OUTDOOR_TEMP", "16"))
+    # 冷房・除湿から暖房へ戻す居住域の温度（これ未満）と、そのときの暖房の設定温度
+    winter_heat_below_temp: float = float(os.getenv("WINTER_HEAT_BELOW_TEMP", "23"))
+    winter_heat_target_temp: int = int(os.getenv("WINTER_HEAT_TARGET_TEMP", "21"))
+    # 自動制御の判断を1行ずつ JSON で残すファイル。空なら残さない（compose で data/decisions.jsonl を指定）
+    decision_log_path: str = os.getenv("DECISION_LOG_PATH", "")
+    decision_log_max_bytes: int = int(os.getenv("DECISION_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+
     layout_file_path: Path = PROJECT_ROOT / "data" / "layout.json"
     layout_example_path: Path = PROJECT_ROOT / "data" / "layout.example.json"
 

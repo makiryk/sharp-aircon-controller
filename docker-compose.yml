@@ -20,6 +20,8 @@ services:
       - MIN_CHANGE_INTERVAL_SECONDS=2400
       - MIN_MODE_CHANGE_INTERVAL_SECONDS=3600
       - DEADBAND_TEMP=0.6
+      # 自動制御の判断を1行ずつ残す（ホストの data/decisions.jsonl。5MB を超えると .1 に退避）
+      - DECISION_LOG_PATH=/app/data/decisions.jsonl
       - MOCK_MODE=${MOCK_MODE:-false}
     volumes:
       # マップ配置データ（layout.json）をホスト側で永続化

@@ -56,6 +56,11 @@ class SafetyGuard:
                 result.should_change = False
                 result.reasoning += "。現在の設定温度が無効です"
                 return result
+            elif command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode:
+                # The present setting belongs to the previous mode, so the ±1℃ step does not apply.
+                target = min(max(target, bounds[0]), bounds[1])
+                if target != command.target_temperature:
+                    result.reasoning += "。設定温度を安全範囲に補正しました"
             else:
                 target = min(max(target, bounds[0]), bounds[1])
                 # Hard limits take priority when the current setting is already unsafe.

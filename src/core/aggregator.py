@@ -21,6 +21,7 @@ class ClimateAggregator:
         self.echonet_client = echonet_client
         self.switchbot_client = switchbot_client
         self._cache = {}
+        self._humidity_estimate_warned = set()
 
     @staticmethod
     def _timestamp(value, now):
@@ -156,7 +157,10 @@ class ClimateAggregator:
             if temp is None:
                 continue
             if humidity is None:
-                logger.warning("Sensor %s humidity estimated from other sensors", device.id)
+                # Aircons never report humidity, so warn once per device instead of every cycle.
+                if device.id not in self._humidity_estimate_warned:
+                    self._humidity_estimate_warned.add(device.id)
+                    logger.warning("Sensor %s humidity estimated from other sensors (reported once)", device.id)
                 humidity = fallback_humidity
             furniture = [f for f in self.layout.furniture if f.x <= device.x <= f.x + f.width and f.y <= device.y <= f.y + f.depth]
             sensors.append(SensorMetric(device.id, device.name, temp, humidity,

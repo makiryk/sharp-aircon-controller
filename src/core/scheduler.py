@@ -1,14 +1,17 @@
 """Serialize collection, inference, safety checks and device writes."""
 import asyncio
+import json
 import logging
 import math
 import re
 import unicodedata
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from src.config import settings
 from src.core.aggregator import ClimateAggregator
-from src.core.ai_engine import GeminiDecisionEngine, is_sleep_time
+from src.core.ai_engine import JST, GeminiDecisionEngine, is_sleep_time
+from src.core.season import is_cold_season
 from src.core.safety_guard import SafetyGuard
 from src.adapters.echonet.client import EchonetClient
 from src.domain.climate import AirconState, AirPurifierState, ClimateSpatialSnapshot
@@ -133,6 +136,8 @@ class AutoAirconController:
     async def _run_unit(self, snapshot: ClimateSpatialSnapshot, force: bool, dry_run: bool, user_feedback=None) -> AIControlDecision:
         key = aircon_key(snapshot.aircon)
         decision = await self.ai_engine.evaluate_climate(snapshot, **({"user_preference": user_feedback} if user_feedback is not None else {}))
+        decision = decision.model_copy(deep=True)
+        self._apply_season_guard(decision, snapshot, user_feedback, key, force)
         if decision.commands.plasmacluster == "keep":
             decision.commands.plasmacluster = None
         # B3 supports integer Celsius; round toward the present setting.
@@ -176,7 +181,8 @@ class AutoAirconController:
                       and abs(snapshot.human_zone_di - previous.human_zone_di) <= 0.8)
             # Inside the deadband, suppress minor tweaks (not mode/power, which have their own guard,
             # nor purifier/plasmacluster). Explicit user feedback is always honoured.
-            if stable and user_feedback is None:
+            # A setting that comes with a mode switch belongs to the new mode and is never a minor tweak.
+            if stable and user_feedback is None and decision.commands.mode is None:
                 minor = ("target_temperature",)
                 if any(getattr(decision.commands, f) is not None for f in minor):
                     self._drop(decision, minor, "居住域の温度・DI変化がデッドバンド内のため現状維持")
@@ -185,6 +191,18 @@ class AutoAirconController:
             bounds = self.safety_guard.heat_temp_range if mode == "heat" else self.safety_guard.cool_temp_range
             decision.commands.target_temperature = max(math.ceil(bounds[0]), min(math.floor(bounds[1]),
                 round(decision.commands.target_temperature)))
+        written = False
+        try:
+            written = await self._write(decision, snapshot, key, dry_run)
+        except Exception as exc:
+            self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written, error=str(exc))
+            raise
+        self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written)
+        self.last_decisions[key] = decision
+        return decision
+
+    async def _write(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot, key: str, dry_run: bool) -> bool:
+        written = False
         if decision.should_change and not dry_run:
             command = decision.commands
             airflow = command.air_purifier_airflow
@@ -205,6 +223,7 @@ class AutoAirconController:
                     self.record_mode_change(key)
                 # Deadband baseline = conditions at the last successful write (not merely the last cycle).
                 self._last_control_snapshots[key] = snapshot
+                written = True
             if purifier_change:
                 extras = {k: v for k, v in dict(humidification=command.purifier_humidification, mode=command.purifier_mode).items() if v is not None}
                 ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,
@@ -212,8 +231,66 @@ class AutoAirconController:
                 if not ok:
                     raise RuntimeError("Air purifier command rejected")
                 self.record_change(purifier_key(snapshot.air_purifier))
-        self.last_decisions[key] = decision
-        return decision
+                written = True
+        return written
+
+    def _apply_season_guard(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot,
+                            user_feedback, key: str, force: bool):
+        """In the cold season never start cooling/drying, and bring a unit left cooling back to heating."""
+        if not is_cold_season(snapshot):
+            return
+        command, aircon = decision.commands, snapshot.aircon
+        if command.mode in ("cool", "dry"):
+            command.mode = None
+            command.target_temperature = None  # the setting was meant for the rejected mode
+            decision.reasoning += "。寒い季節のため冷房・除湿への切り替えは行いません"
+        feedback = (user_feedback if isinstance(user_feedback, dict)
+                    else user_feedback.model_dump() if user_feedback is not None else {})
+        feels_cold = feedback.get("feeling") == "cold" or "寒" in (feedback.get("comment") or "")
+        t = snapshot.human_zone_temp
+        room_cold = math.isfinite(t) and 0 < t < settings.winter_heat_below_temp
+        if (aircon.is_on and not aircon.stale and command.power != "off" and command.mode is None
+                and aircon.operation_mode in ("cool", "dry") and (feels_cold or room_cold)
+                and (force or not self._mode_recently_changed(key))):
+            command.mode = "heat"
+            command.target_temperature = settings.winter_heat_target_temp + (1 if feels_cold else 0)
+            decision.reasoning += "。寒い季節に冷房・除湿で運転していたため暖房へ切り替えます"
+        decision.should_change = any(v is not None for v in command.model_dump().values())
+
+    def _log_decision(self, snapshot: ClimateSpatialSnapshot, decision: AIControlDecision, key: str,
+                      force: bool, dry_run: bool, user_feedback, written: bool, error: Optional[str] = None):
+        """Append one JSON line per decision so mode choices can be reviewed later."""
+        path = settings.decision_log_path
+        if not path:
+            return
+        aircon, weather = snapshot.aircon, snapshot.outdoor_weather
+        feedback = (user_feedback if isinstance(user_feedback, dict)
+                    else user_feedback.model_dump() if user_feedback is not None else {})
+        record = {
+            "ts": datetime.now(JST).isoformat(timespec="seconds"), "device": key, "zone": snapshot.zone,
+            "season": "cold" if is_cold_season(snapshot) else "warm", "source": decision.source,
+            "force": force, "dry_run": dry_run, "feeling": feedback.get("feeling"),
+            "state": {"is_on": aircon.is_on, "mode": aircon.operation_mode, "target": aircon.target_temperature,
+                      "volume": aircon.air_volume, "stale": aircon.stale},
+            "room": {"temp": round(snapshot.human_zone_temp, 1), "humidity": round(snapshot.human_zone_humidity, 1),
+                     "di": snapshot.human_zone_di},
+            "outdoor": {"temp": weather.temperature if weather else snapshot.outdoor_temperature,
+                        "max": weather.temp_max if weather else None, "min": weather.temp_min if weather else None},
+            "should_change": decision.should_change,
+            "commands": {k: v for k, v in decision.commands.model_dump().items() if v is not None},
+            "written": written, "reasoning": decision.reasoning[:600],
+        }
+        if error:
+            record["error"] = error[:300]
+        try:
+            file = Path(path)
+            file.parent.mkdir(parents=True, exist_ok=True)
+            if file.exists() and file.stat().st_size > settings.decision_log_max_bytes:
+                file.replace(file.with_name(file.name + ".1"))
+            with file.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except OSError as exc:
+            logger.warning("判断ログを書けませんでした: %s", exc)
 
     async def start_loop(self, interval_minutes=None, stop_event: Optional[asyncio.Event] = None):
         if interval_minutes is not None and (not math.isfinite(interval_minutes) or interval_minutes <= 0):
