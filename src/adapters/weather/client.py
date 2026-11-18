@@ -6,6 +6,8 @@ import logging
 import math
 import re
 import time
+from dataclasses import replace
+from datetime import date, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -19,9 +21,13 @@ ZIPCLOUD_URL = "https://zipcloud.ibsnet.co.jp/api/search"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 WEATHER_TTL_SECONDS = 15 * 60
-MAX_STALE_SECONDS = 30 * 60  # 一時的な失敗では、直前の値をここまで使い続ける
+# 一時的な失敗では、直前の値をここまで使い続ける。自動運転は 30 分（就寝時 60 分）ごとなので、
+# 1 回分の失敗を前回の値でしのげる長さにする（30 分だと前回の値がほぼ必ず期限切れになっていた）。
+MAX_STALE_SECONDS = 75 * 60
 FAILURE_TTL_SECONDS = 60     # 失敗後はこの間再試行しない（毎秒のアクセスを防ぐ）
-TIMEOUT_SECONDS = 5.0
+TIMEOUT_SECONDS = 5.0        # 郵便番号の検索
+WEATHER_TIMEOUT = httpx.Timeout(10.0, connect=10.0)  # 2026-11-17〜18 に TLS の接続が 5 秒で切れ続けた
+WEATHER_ATTEMPTS = 2         # 接続エラー（TLS のタイムアウトなど）は 1 回だけやり直す
 
 # WMO weather code → 日本語名
 WEATHER_NAMES = {
@@ -33,8 +39,11 @@ WEATHER_NAMES = {
     95: "雷雨", 96: "雷雨（雹）", 99: "激しい雷雨（雹）",
 }
 
-# (lat, lon) -> (取得時刻 monotonic, OutdoorWeather or None, 次に再試行してよい時刻 monotonic)
+# (lat, lon) -> (取得時刻 monotonic, OutdoorWeather or None, 次に再試行してよい時刻 monotonic, 取得した JST の日付)
 _weather_cache: dict = {}
+# (JST の日付, その日に最後に取れた予報の最高気温)。季節の判定用。現在地は 1 か所の前提
+_today_high: Optional[tuple] = None
+JST = timezone(timedelta(hours=9), name="JST")
 
 
 def weather_name(code: Optional[int]) -> str:
@@ -149,27 +158,88 @@ def fetch_weather(lat: float, lon: float) -> Optional[OutdoorWeather]:
     now = time.monotonic()
     cached = _weather_cache.get(key)
     if cached:
-        fetched_at, value, retry_at = cached
-        if now < retry_at or (value is not None and now - fetched_at < WEATHER_TTL_SECONDS):
+        fetched_at, value, retry_at, fetched_day = cached
+        if now < retry_at:
+            return _for_today(value, fetched_day)
+        if value is not None and now - fetched_at < WEATHER_TTL_SECONDS and fetched_day == _today_jst():
             return value
     params = {"latitude": coords[0], "longitude": coords[1], "timezone": "Asia/Tokyo",
               "current": "temperature_2m,relative_humidity_2m,weather_code,apparent_temperature,precipitation,wind_speed_10m",
               "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"}
-    result = None
-    try:
-        with httpx.Client(timeout=TIMEOUT_SECONDS) as client:
-            response = client.get(OPEN_METEO_URL, params=params)
-            response.raise_for_status()
-            result = _parse_weather(response.json())
-    except (httpx.HTTPError, ValueError, AttributeError) as exc:
-        logger.warning("天気の取得に失敗しました: %s", exc)
+    result, forecast_day = None, None
+    for attempt in range(1, WEATHER_ATTEMPTS + 1):
+        try:
+            with httpx.Client(timeout=WEATHER_TIMEOUT) as client:
+                response = client.get(OPEN_METEO_URL, params=params)
+                response.raise_for_status()
+                data = response.json()
+                result, forecast_day = _parse_weather(data), _forecast_day(data)
+            break
+        except httpx.TransportError as exc:  # connect / TLS handshake / read timeouts: worth one more try
+            if attempt < WEATHER_ATTEMPTS:
+                logger.info("天気の取得をやり直します（%s）", _describe(exc))
+                continue
+            logger.warning("天気の取得に失敗しました（%s）", _describe(exc))
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            logger.warning("天気の取得に失敗しました（%s）", _describe(exc))
+            break
+    now = time.monotonic()  # retries may have taken a while; back off from when they ended
+    today = _today_jst()
     if result is not None:
-        _weather_cache[key] = (now, result, 0.0)
+        # The daily values belong to the forecast's own date (a request across midnight can return yesterday).
+        day = forecast_day or today
+        result = _for_today(result, day)
+        _weather_cache[key] = (now, result, 0.0, today)
+        if result.temp_max is not None:
+            remember_today_high(result.temp_max, day)
         return result
     previous = cached[1] if cached and cached[1] is not None and now - cached[0] < MAX_STALE_SECONDS else None
-    _weather_cache[key] = (cached[0] if previous else now, previous, now + FAILURE_TTL_SECONDS)
+    previous = _for_today(previous, cached[3]) if previous is not None else None
+    _weather_cache[key] = (cached[0] if previous else now, previous, now + FAILURE_TTL_SECONDS,
+                           cached[3] if previous else today)
     return previous
 
 
+def _for_today(value: Optional[OutdoorWeather], day: Optional[date]) -> Optional[OutdoorWeather]:
+    """Daily values (high, low, rain chance) belong to their own date; drop them on another day."""
+    if value is None or day == _today_jst():
+        return value
+    return replace(value, temp_max=None, temp_min=None, pop=None)
+
+
+def _describe(exc: Exception) -> str:
+    """Status code or exception type only: the request URL carries the home's coordinates."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
+def _forecast_day(data: dict) -> Optional[date]:
+    try:
+        return date.fromisoformat(((data.get("daily") or {}).get("time") or [None])[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def _today_jst() -> date:
+    from src.core.ai_engine import current_time_jst  # lazy: share the engine's (patchable) clock without a cycle
+    now = current_time_jst()
+    return (now.astimezone(JST) if now.tzinfo else now).date()
+
+
+def remember_today_high(temp_max: float, day: Optional[date] = None) -> None:
+    """Keep today's forecast high: it does not change within the day, so the season stays stable
+    even while the weather API is failing."""
+    global _today_high
+    _today_high = (day or _today_jst(), temp_max)  # one assignment: readers on other threads never see it half-set
+
+
+def today_high(day: Optional[date] = None) -> Optional[float]:
+    entry = _today_high
+    return entry[1] if entry is not None and entry[0] == (day or _today_jst()) else None
+
+
 def clear_cache() -> None:
+    global _today_high
     _weather_cache.clear()
+    _today_high = None
