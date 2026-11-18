@@ -178,7 +178,8 @@ class GeminiDecisionEngine:
                      "user_preference": user_preference or {}, **time_context(), **season_context(snapshot)},
                      default=str, ensure_ascii=False)}]}],
                    "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
-        async with httpx.AsyncClient(timeout=30) as client:
+        # A connect timeout must fail fast: it is retried once, and the cycle holds the controller lock.
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
             response = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent",
                 headers={"x-goog-api-key": self.api_key}, json=payload)

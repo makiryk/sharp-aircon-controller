@@ -7,7 +7,7 @@ import math
 import re
 import time
 from dataclasses import replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -159,8 +159,9 @@ def fetch_weather(lat: float, lon: float) -> Optional[OutdoorWeather]:
     cached = _weather_cache.get(key)
     if cached:
         fetched_at, value, retry_at, fetched_day = cached
-        if now < retry_at or (value is not None and now - fetched_at < WEATHER_TTL_SECONDS
-                              and fetched_day == _today_jst()):
+        if now < retry_at:
+            return _for_today(value, fetched_day)
+        if value is not None and now - fetched_at < WEATHER_TTL_SECONDS and fetched_day == _today_jst():
             return value
     params = {"latitude": coords[0], "longitude": coords[1], "timezone": "Asia/Tokyo",
               "current": "temperature_2m,relative_humidity_2m,weather_code,apparent_temperature,precipitation,wind_speed_10m",
@@ -176,29 +177,41 @@ def fetch_weather(lat: float, lon: float) -> Optional[OutdoorWeather]:
             break
         except httpx.TransportError as exc:  # connect / TLS handshake / read timeouts: worth one more try
             if attempt < WEATHER_ATTEMPTS:
-                logger.info("天気の取得をやり直します: %s", exc)
+                logger.info("天気の取得をやり直します（%s）", _describe(exc))
                 continue
-            logger.warning("天気の取得に失敗しました: %s", exc)
+            logger.warning("天気の取得に失敗しました（%s）", _describe(exc))
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
-            logger.warning("天気の取得に失敗しました: %s", exc)
+            logger.warning("天気の取得に失敗しました（%s）", _describe(exc))
             break
     now = time.monotonic()  # retries may have taken a while; back off from when they ended
     today = _today_jst()
     if result is not None:
         # The daily values belong to the forecast's own date (a request across midnight can return yesterday).
         day = forecast_day or today
-        if day != today:
-            result = replace(result, temp_max=None, temp_min=None, pop=None)
+        result = _for_today(result, day)
         _weather_cache[key] = (now, result, 0.0, today)
         if result.temp_max is not None:
             remember_today_high(result.temp_max, day)
         return result
     previous = cached[1] if cached and cached[1] is not None and now - cached[0] < MAX_STALE_SECONDS else None
-    if previous is not None and cached[3] != today:
-        previous = replace(previous, temp_max=None, temp_min=None, pop=None)  # yesterday's daily values
+    previous = _for_today(previous, cached[3]) if previous is not None else None
     _weather_cache[key] = (cached[0] if previous else now, previous, now + FAILURE_TTL_SECONDS,
                            cached[3] if previous else today)
     return previous
+
+
+def _for_today(value: Optional[OutdoorWeather], day: Optional[date]) -> Optional[OutdoorWeather]:
+    """Daily values (high, low, rain chance) belong to their own date; drop them on another day."""
+    if value is None or day == _today_jst():
+        return value
+    return replace(value, temp_max=None, temp_min=None, pop=None)
+
+
+def _describe(exc: Exception) -> str:
+    """Status code or exception type only: the request URL carries the home's coordinates."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
 
 
 def _forecast_day(data: dict) -> Optional[date]:
@@ -209,11 +222,8 @@ def _forecast_day(data: dict) -> Optional[date]:
 
 
 def _today_jst() -> date:
-    try:  # share the decision engine's (patchable) clock; imported lazily to avoid an import cycle
-        from src.core.ai_engine import current_time_jst
-        now = current_time_jst()
-    except ImportError:
-        now = datetime.now(JST)
+    from src.core.ai_engine import current_time_jst  # lazy: share the engine's (patchable) clock without a cycle
+    now = current_time_jst()
     return (now.astimezone(JST) if now.tzinfo else now).date()
 
 

@@ -92,7 +92,31 @@ def test_weather_uses_the_forecast_date_for_the_high(monkeypatch):
     assert weather.today_high() is None
 
 
-def test_success_remembers_todays_high():
+def test_weather_backoff_across_midnight_drops_yesterdays_daily_values(monkeypatch):
+    """23:40 success, 23:59:30 failure (60 s back-off), 00:00:10 call inside the back-off."""
+    day = {"now": datetime(2026, 11, 18, 23, 40, tzinfo=ai_engine.JST)}
+    monkeypatch.setattr(ai_engine, "current_time_jst", lambda: day["now"])
+    responses = [httpx.Response(200, json=OPEN_METEO), httpx.Response(503)]
+    with handler_client(lambda r: responses.pop(0)), patch.object(weather.time, "monotonic") as clock:
+        clock.return_value = 0.0
+        weather.fetch_weather(35.0, 139.0)
+        day["now"], clock.return_value = datetime(2026, 11, 18, 23, 59, 30, tzinfo=ai_engine.JST), 19 * 60 + 30
+        assert weather.fetch_weather(35.0, 139.0).temp_max == 24.0
+        day["now"], clock.return_value = datetime(2026, 11, 19, 0, 0, 10, tzinfo=ai_engine.JST), 20 * 60 + 10
+        assert weather.fetch_weather(35.0, 139.0).temp_max is None
+
+
+def test_failure_logs_never_include_the_request_url(caplog):
+    def timeout(request):
+        raise httpx.ConnectTimeout(f"timed out: {request.url}")
+
+    with handler_client(timeout):
+        weather.fetch_weather(35.123, 139.456)
+    assert "35.123" not in caplog.text and "ConnectTimeout" in caplog.text
+
+
+def test_success_remembers_todays_high(monkeypatch):
+    monkeypatch.setattr(ai_engine, "current_time_jst", lambda: datetime(2026, 11, 19, 12, tzinfo=ai_engine.JST))
     with handler_client(lambda r: httpx.Response(200, json=OPEN_METEO)):
         weather.fetch_weather(35.0, 139.0)
     assert weather.today_high() == 24.0
