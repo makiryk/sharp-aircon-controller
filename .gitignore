@@ -36,6 +36,9 @@ deploy/secrets/
 .vscode/
 .idea/
 
+# Runtime data（自動制御の判断ログ）
+data/decisions.jsonl*
+
 # Testing & Coverage
 .coverage
 htmlcov/

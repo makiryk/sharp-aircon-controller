@@ -158,7 +158,8 @@ class AutoAirconController:
             self._drop(decision, aircon_fields, "チャタリング防止インターバル待機中")
         if not force and self._mode_recently_changed(key):
             # A setting that came with a mode switch belongs to that mode; drop it together with the mode.
-            fields = ("mode", "power", "target_temperature") if decision.commands.mode is not None else ("mode", "power")
+            fields = (("mode", "power", "target_temperature", "air_volume", "air_direction")
+                      if decision.commands.mode is not None else ("mode", "power"))
             self._drop(decision, fields, "運転モード/電源の切り替え待機中（安定化バッファ）")
         if snapshot.aircon.stale:
             self._drop(decision, aircon_fields, "エアコンの最新状態を取得できないため操作しません")
@@ -184,11 +185,11 @@ class AutoAirconController:
             # Inside the deadband, suppress minor tweaks (not mode/power, which have their own guard,
             # nor purifier/plasmacluster). Explicit user feedback is always honoured.
             # A setting that comes with a mode switch belongs to the new mode and is never a minor tweak.
-            if stable and user_feedback is None and decision.commands.mode is None:
+            if stable and user_feedback is None and decision.commands.mode not in ("cool", "heat"):
                 minor = ("target_temperature",)
                 if any(getattr(decision.commands, f) is not None for f in minor):
                     self._drop(decision, minor, "居住域の温度・DI変化がデッドバンド内のため現状維持")
-        if decision.commands.target_temperature is not None:
+        if decision.commands.target_temperature is not None and math.isfinite(decision.commands.target_temperature):
             mode = decision.commands.mode or snapshot.aircon.operation_mode
             bounds = self.safety_guard.heat_temp_range if mode == "heat" else self.safety_guard.cool_temp_range
             decision.commands.target_temperature = max(math.ceil(bounds[0]), min(math.floor(bounds[1]),
@@ -246,6 +247,8 @@ class AutoAirconController:
                 setattr(command, field, None)
         if not is_cold_season(snapshot):
             return
+        if aircon.is_on and command.mode == aircon.operation_mode:
+            command.mode = None  # repeating the present mode is not a switch
         cooling_now = aircon.operation_mode in ("cool", "dry")
         rejected = command.mode in ("cool", "dry")
         if rejected:
@@ -253,30 +256,47 @@ class AutoAirconController:
             # The setting and airflow were chosen for the rejected mode.
             command.target_temperature = command.air_volume = command.air_direction = None
             decision.reasoning += "。寒い季節のため冷房・除湿への切り替えは行いません"
-        if command.power == "on" and not aircon.is_on and command.mode is None and (rejected or cooling_now):
-            command.power = None  # would start the unit in its last cooling/drying mode
+        start_rejected = (command.power == "on" and not aircon.is_on and command.mode is None
+                          and (rejected or cooling_now))
+        if start_rejected:
+            # Would start the unit in its last cooling/drying mode; nothing else may be sent to it either.
+            command.power = command.target_temperature = command.air_volume = command.air_direction = None
             decision.reasoning += "。寒い季節のため冷房・除湿での起動は行いません"
+        current = aircon.target_temperature
+        if (cooling_now and command.mode is None and command.target_temperature is not None
+                and current is not None and command.target_temperature < current):
+            command.target_temperature = None  # never strengthen cooling in the cold season
+            decision.reasoning += "。寒い季節のため冷房の設定温度は下げません"
         feedback = (user_feedback if isinstance(user_feedback, dict)
                     else user_feedback.model_dump() if user_feedback is not None else {})
         feeling, comment = feedback.get("feeling"), feedback.get("comment") or ""
-        feels_cold = feeling == "cold" or (feeling in (None, "clear")
-                                           and ("寒い" in comment or "cold" in comment.lower()))
+        explicit = feeling not in (None, "clear")
+        feels_cold = feeling == "cold" or (not explicit and ("寒い" in comment or "cold" in comment.lower()))
+        feels_warm = feeling in ("hot", "humid") or (not explicit and any(w in comment for w in ("暑", "蒸し")))
         t = snapshot.human_zone_temp
-        room_cold = math.isfinite(t) and 0 < t < settings.winter_heat_below_temp
+        room_cold = math.isfinite(t) and 0 < t < settings.winter_heat_below_temp and not feels_warm
         if (aircon.is_on and not aircon.stale and command.power != "off" and command.mode is None
                 and cooling_now and (feels_cold or room_cold)
-                and (force or not self._mode_recently_changed(key))):
-            command.mode = "heat"
-            command.target_temperature = settings.winter_heat_target_temp + (1 if feels_cold else 0)
+                and (force or not (self._mode_recently_changed(key) or self._recently_changed(key)))):
+            low, high = self.safety_guard.heat_temp_range
+            target = settings.winter_heat_target_temp + (1 if feels_cold else 0)
+            command.mode, command.target_temperature = "heat", max(math.ceil(low), min(math.floor(high), target))
+            if not decision.should_change:
+                command.air_volume = None  # a "no change" answer's filled-in fields carry no intent
             if aircon.air_direction is not None:
                 baby = snapshot.household is not None and snapshot.household.has_baby
                 command.air_direction = "horizontal" if baby else "lower"
             message = f"寒い季節に冷房・除湿で運転していたため、暖房{command.target_temperature}℃へ切り替えます"
             decision.reasoning += f"。{message}"
             decision.user_message_ja = message
-        elif rejected:
+            decision.should_change = True
+        elif start_rejected:
+            decision.user_message_ja = "寒い季節のため冷房・除湿では起動しません"
+        elif rejected and command.power != "off":
             decision.user_message_ja = "寒い季節のため冷房・除湿には切り替えず、現在の運転を続けます"
-        decision.should_change = any(v is not None for v in command.model_dump().values())
+        # Never turn a "no change" answer into a write; only drop what is left empty.
+        decision.should_change = decision.should_change and any(
+            v is not None for v in command.model_dump().values())
 
     def _log_decision(self, snapshot: ClimateSpatialSnapshot, decision: AIControlDecision, key: str,
                       force: bool, dry_run: bool, user_feedback, written: bool, error: Optional[str] = None):

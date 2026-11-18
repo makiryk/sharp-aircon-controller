@@ -199,6 +199,54 @@ async def test_decision_log_survives_nan(monkeypatch, tmp_path):
     assert record["room"]["di"] is None
 
 
+async def test_winter_no_change_answer_is_not_written():
+    """Gemini fills required fields even when should_change is false; winter must not flip it to a write."""
+    s = winter(temp=24, mode="heat", target=22)
+    no_change = decision(mode="keep", target_temperature=25, air_volume="low")
+    no_change.should_change = False
+    ctl = run_with(s, no_change)
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert not result.should_change
+
+
+async def test_winter_rejected_start_sends_nothing():
+    s = winter()
+    s.aircon.is_on = False
+    ctl = run_with(s, decision(power="on", mode="keep", target_temperature=25, air_volume="low"))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert "起動しません" in result.user_message_ja
+
+
+@pytest.mark.parametrize("feedback", [{"feeling": "hot"}, {"comment": "暑い"}])
+async def test_winter_hot_feedback_never_switches_to_heat(feedback):
+    ctl = run_with(winter())
+    _, result = await ctl.run_once(user_feedback=feedback)
+    assert result.commands.mode != "heat"
+
+
+async def test_winter_never_lowers_cooling_setting():
+    ctl = run_with(winter(temp=24, target=26), decision(mode="cool", target_temperature=25))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert "設定温度は下げません" in result.reasoning
+
+
+async def test_winter_heat_switch_waits_for_change_interval():
+    ctl = run_with(winter())
+    ctl.last_change_times["127.0.0.1"] = datetime.now(timezone.utc) - timedelta(minutes=5)
+    _, result = await ctl.run_once()
+    assert result.commands.mode is None and "暖房" not in result.user_message_ja
+
+
+def test_switch_to_fan_keeps_deadband():
+    from src.core.safety_guard import SafetyGuard
+    s = winter(mode="cool", target=26)
+    result = SafetyGuard().filter_decision(decision(mode="fan", target_temperature=26), s.aircon, None)
+    assert result.commands.mode == "fan" and result.commands.target_temperature is None
+
+
 async def test_decision_log_failure_does_not_stop_control(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "decision_log_path", str(tmp_path))  # a directory: open() fails
     ctl = run_with(winter())
