@@ -56,6 +56,11 @@ class SafetyGuard:
                 result.should_change = False
                 result.reasoning += "。現在の設定温度が無効です"
                 return result
+            elif command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode:
+                # The present setting belongs to the previous mode, so the ±1℃ step does not apply.
+                target = min(max(target, bounds[0]), bounds[1])
+                if target != command.target_temperature:
+                    result.reasoning += "。設定温度を安全範囲に補正しました"
             else:
                 target = min(max(target, bounds[0]), bounds[1])
                 # Hard limits take priority when the current setting is already unsafe.
@@ -73,7 +78,9 @@ class SafetyGuard:
                 setattr(command, field, None)
         if command.air_purifier_airflow == "keep":
             command.air_purifier_airflow = None
-        if not force and target is not None and current is not None and abs(target - current) <= self.deadband_temp:
+        # A setting that comes with a switch to cool/heat belongs to the new mode, so the deadband does not apply.
+        if (not force and target is not None and current is not None and command.mode not in ("cool", "heat")
+                and abs(target - current) <= self.deadband_temp):
             command.target_temperature = None
         if not any(v is not None for v in command.model_dump().values()):
             result.should_change = False
@@ -87,6 +94,9 @@ class SafetyGuard:
                 command.mode is not None or command.power is not None):
             elapsed = (datetime.now(last_mode_change_time.tzinfo) - last_mode_change_time).total_seconds()
             if elapsed < self.min_mode_change_interval_seconds:
+                if command.mode is not None:
+                    # chosen for the mode that is now on hold
+                    command.target_temperature = command.air_volume = command.air_direction = None
                 command.mode = command.power = None
                 result.reasoning += "。運転モード/電源の切り替え待機中（安定化バッファ）"
                 if not any(v is not None for v in command.model_dump().values()):

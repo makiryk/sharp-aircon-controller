@@ -171,7 +171,7 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
                     async with service.controller._lock:
                         snapshots = await service.controller.aggregator.collect_snapshots()
                     snapshot = select_room_snapshots(snapshots, room)[0]
-                modes = {"cool": "冷房", "heat": "暖房", "dry": "除湿", "fan": "送風", "auto": "自動"}
+                modes = {"other": "おまかせ", "cool": "冷房", "heat": "暖房", "dry": "除湿", "fan": "送風", "auto": "自動"}
                 units = [snapshot.aircon] if room else snapshot.aircons or [snapshot.aircon]
                 state = "、".join(f"{u.name or u.device_id or 'エアコン'}は" +
                     (modes.get(u.operation_mode, u.operation_mode) if u.is_on else "停止中") +

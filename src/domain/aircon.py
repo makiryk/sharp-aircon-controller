@@ -25,3 +25,5 @@ class AIControlDecision(BaseModel):
     commands: AirconControlCommand
     reasoning: str
     user_message_ja: str
+    # 判断元（gemini / rule）。Gemini の応答スキーマには含めず、受け取った後で付ける
+    source: Optional[str] = None

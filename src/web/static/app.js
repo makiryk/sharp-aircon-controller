@@ -5,7 +5,7 @@ const canvas = $('floor-map'), ctx = canvas.getContext('2d');
 let layout, snapshot, selected, dragging, viewport, dirty = false, heatDirty = true;
 const heat = document.createElement('canvas'), heatCtx = heat.getContext('2d');
 let noticeTimer;
-const modes = {cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動',horizontal:'水平',lower:'下向き',upper:'上向き',silent:'静音',low:'弱',med:'中',high:'強'};
+const modes = {other:'おまかせ',cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動',horizontal:'水平',lower:'下向き',upper:'上向き',silent:'静音',low:'弱',med:'中',high:'強'};
 const fmt = n => Number.isFinite(n) ? n.toFixed(1) : '—';
 // ---- 表示モードと高さの共通定義（2D / 2.5D 鳥瞰 / 3D 空間で共有） ----
 let viewMode='2d';
@@ -325,7 +325,7 @@ function airconPicker(){let sel=$('aircon-select');if(!sel){sel=document.createE
 let lastStatus=null,lastSynced='';
 function syncAirconSelect(d){const sel=$('aircon-select');if(!sel)return;const id=d.device_id||d.id;if([...sel.options].some(o=>o.value===id)&&sel.value!==id){sel.value=id;lastStatus&&updateStatus(lastStatus);}}
 // 手動操作フォームを対象エアコンの現在値に合わせる（変化があったときだけ。入力途中の値を3秒ごとに潰さない）
-function syncControlForm(unit,id){if(!unit)return;const direction=$('control-form').elements.air_direction;const supported=unit.air_direction!=null;direction.disabled=!supported;let unsupported=direction.querySelector('[data-unsupported]');if(!supported&&!unsupported){unsupported=document.createElement('option');unsupported.value='';unsupported.textContent='非対応';unsupported.dataset.unsupported='true';direction.prepend(unsupported);}if(supported&&unsupported)unsupported.remove();const vals={power:unit.is_on?'on':'off',mode:unit.operation_mode,target_temperature:unit.target_temperature||26,air_volume:unit.air_volume||'auto',air_direction:supported?unit.air_direction:''};const key=id+'|'+JSON.stringify(vals);if(key===lastSynced)return;lastSynced=key;const form=$('control-form');for(const [name,v]of Object.entries(vals)){const el=form.elements[name];if(!el||v==null)continue;if(el.tagName==='SELECT'&&![...el.options].some(o=>o.value===String(v)))continue;el.value=v;}}
+function syncControlForm(unit,id){if(!unit)return;const direction=$('control-form').elements.air_direction;const supported=unit.air_direction!=null;direction.disabled=!supported;let unsupported=direction.querySelector('[data-unsupported]');if(!supported&&!unsupported){unsupported=document.createElement('option');unsupported.value='';unsupported.textContent='非対応';unsupported.dataset.unsupported='true';direction.prepend(unsupported);}if(supported&&unsupported)unsupported.remove();const vals={power:unit.is_on?'on':'off',mode:unit.operation_mode,target_temperature:unit.target_temperature||26,air_volume:unit.air_volume||'auto',air_direction:supported?unit.air_direction:''};const key=id+'|'+JSON.stringify(vals);if(key===lastSynced)return;lastSynced=key;const form=$('control-form');for(const [name,v]of Object.entries(vals)){const el=form.elements[name];if(!el||v==null)continue;if(el.tagName==='SELECT'&&![...el.options].some(o=>o.value===String(v))){if(name==='mode')el.value='keep';continue;}el.value=v;}}
 let autoControlEnabled, autoControlPending=false, autoControlRevision=0;
 function syncAutoControl(enabled){
   if(typeof enabled!=='boolean')return;

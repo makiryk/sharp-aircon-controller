@@ -10,16 +10,17 @@ import httpx
 from src.config import settings
 from src.domain.aircon import AIControlDecision, AirconControlCommand, UserFeedback
 from src.domain.climate import ClimateSpatialSnapshot, calculate_discomfort_index
+from src.core.season import season_label
 
 logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = """あなたはスマート空調制御の空調工学専門AIです。
 複数センサーの温湿度・座標・床上高・人の定位置から快適・省エネ・安全な運転を選びます。
-天井温度トラップを回避します。吸込温度が高くても居住域が24〜26℃、DI<72なら冷房設定を絶対に下げず、水平/上向きの微風や空気清浄機で循環させます。
-湿度管理を最優先とし、25℃前後で湿度60%超なら過冷却せず弱冷房除湿を選びます。
+冷房時は天井温度トラップを回避します。吸込温度が高くても居住域が24〜26℃、DI<72なら冷房設定を絶対に下げず、水平/上向きの微風や空気清浄機で循環させます。
+暖かい季節は湿度管理を最優先とし、25℃前後で湿度60%超なら過冷却せず弱冷房除湿を選びます。
 is_human_pointの場所へ冷房の強風を直撃させず、風向をそらすか微風を選びます。
 変更は原則±0.5〜1.0℃とし、安定時は頻繁な変更を避け、現状維持（should_change: false）を基本とします。
 入力の current_time_jst（日本標準時）、time_phase、time_guideline を考慮します。
-就寝時間帯（23:00〜06:00、sleep）は深部体温の下降と良質な睡眠を促すため、蒸し暑い熱帯夜の寝苦しさを防ぐよう適切な冷房・除湿を維持します。過冷却を避け、風量は静音（silent）または微風（low）、対応機種の風向は体に直接当たらない水平（horizontal）を選びます。
+就寝時間帯（23:00〜06:00、sleep）は深部体温の下降と良質な睡眠を促します。暖かい季節（season=warm）は熱帯夜の寝苦しさを防ぐよう適切な冷房・除湿を維持し、寒い季節（season=cold）は暖房で寝室を20〜22℃程度に保ち、足元の冷えと過乾燥を避けます。どちらも過冷却・過加熱を避け、風量は静音（silent）または微風（low）、対応機種の風向は体に直接当たらない向きを選びます。
 暖房時は冷房と区別し、足元に温風を届けます。
 制御対象は snapshot.aircon の1台だけです。aircons は家全体の参考情報で、ほかの機器への指示は出しません。
 aircon.target_temperature が null（自動運転など）のときは、冷房・暖房へ切り替える場合を除き温度を変えません。air_direction が null の機種には風向を指示しません。
@@ -42,15 +43,21 @@ household.notes は自由記述の補足情報として参考にしますが、�
 SYSTEM_PROMPT += """
 外気・天気（snapshot.outdoor_weather。null のときは外気情報なしとして従来どおり判断）:
 location_name（現在地）、temperature（外気温）、humidity（外気湿度）、apparent_temperature（体感温度）、weather_name（天気）、temp_max / temp_min（本日の最高/最低気温）、pop（降水確率）、precipitation（降水量）を参考にします。
-外気温が高く本日の最高気温も高い、または日射の強い晴天の日中は、日射負荷の増加を見込んで先回りで冷房を維持・強化し、窓際（has_solar_radiation）の温度上昇に備えます。夕方以降に外気温が下がる見込みなら、過冷却を避けて設定温度を緩めます。
-外気湿度が高い、または雨・降水確率が高い日は、室内の湿度上昇を見込んで除湿を優先し、換気に頼らず除湿・弱冷房で湿度を整えます。外気が室温より低く乾燥している場合は、冷房を弱めて送風や換気の併用を提案します。
+暖かい季節（season=warm）は、外気温が高く本日の最高気温も高い、または日射の強い晴天の日中に、日射負荷の増加を見込んで先回りで冷房を維持・強化し、窓際（has_solar_radiation）の温度上昇に備えます。夕方以降に外気温が下がる見込みなら、過冷却を避けて設定温度を緩めます。
+暖かい季節に外気湿度が高い、または雨・降水確率が高い日は、室内の湿度上昇を見込んで除湿を優先し、換気に頼らず除湿・弱冷房で湿度を整えます。外気が室温より低く乾燥している場合は、冷房を弱めて送風や換気の併用を提案します。
 冬は外気温が低いほど窓際の冷気と足元の冷えに注意します。外気情報は先回りの参考であり、居住域の実測値と家族構成への配慮、運転モード安定維持の規則を上書きしません。
 外気の根拠を使ったときは reasoning と user_message_ja に簡潔に記載します。
 """
 
+SYSTEM_PROMPT += """
+季節（入力の season。cold は寒い季節、warm は暖かい季節。season_guideline も参照）:
+season が cold のときは冷房（cool）・除湿（dry）を選びません（システムが拒否します）。冷房・除湿・送風で運転中に居住域が冷えている、またはユーザーが寒いと感じているなら、運転モード安定維持の例外として暖房（heat）へ切り替えます。冬の暖房は20〜22℃を目安にし、過加熱と過乾燥を避けます。
+aircon.operation_mode が auto または other のときは、機器が冷暖房を自動で選ぶおまかせ運転です。季節に合わない運転が続くなど明確な理由がない限り、運転モードを変えません。
+"""
+
 JST = timezone(timedelta(hours=9), name="JST")
 TIME_GUIDELINES = {
-    "sleep": "就寝時間帯。過冷却を避けて冷房・除湿を維持し、静音または微風と水平風向で安眠を支えます。",
+    "sleep": "就寝時間帯。季節に合った運転（暖かい季節は冷房・除湿、寒い季節は暖房）を穏やかに維持し、静音または微風と体に当たらない風向で安眠を支えます。",
     "morning": "起床・早朝。起床時の温湿度を考慮し、急激な温度変化を避けます。",
     "daytime": "日中。居住域の温湿度に基づき快適性と省エネを両立します。",
     "evening": "夕方・夜間。就寝前の快適性を保ち、安定時は現状維持します。",
@@ -70,6 +77,17 @@ def is_sleep_time(dt: Optional[datetime] = None) -> bool:
     if start > end:
         return now.hour >= start or now.hour < end
     return start <= now.hour < end
+
+
+SEASON_GUIDELINES = {
+    "cold": "寒い季節。冷房・除湿は選ばず、暖房（20〜22℃目安）で足元の冷えと過乾燥を避けます。",
+    "warm": "暖かい季節。居住域の温湿度に応じて冷房・除湿・送風を選び、過冷却を避けます。",
+}
+
+
+def season_context(snapshot):
+    season = season_label(snapshot)
+    return {"season": season, "season_guideline": SEASON_GUIDELINES[season]}
 
 
 def time_context():
@@ -129,7 +147,8 @@ class GeminiDecisionEngine:
         snapshot_data["outdoor_weather"] = asdict(snapshot.outdoor_weather) if snapshot.outdoor_weather else None
         payload = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                    "contents": [{"parts": [{"text": json.dumps({"snapshot": snapshot_data,
-                     "user_preference": user_preference or {}, **time_context()}, default=str, ensure_ascii=False)}]}],
+                     "user_preference": user_preference or {}, **time_context(), **season_context(snapshot)},
+                     default=str, ensure_ascii=False)}]}],
                    "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
@@ -139,6 +158,7 @@ class GeminiDecisionEngine:
         parts = response.json()["candidates"][0]["content"]["parts"]
         decision = AIControlDecision.model_validate_json("".join(p.get("text", "") for p in parts), strict=True)
         validate_commands(decision.commands)
+        decision.source = "gemini"
         return decision
 
     def _fallback(self, snapshot, user_preference=None):
@@ -160,8 +180,14 @@ class GeminiDecisionEngine:
             reasons.append("停止中の機器は自動起動しません")
         else:
             heating = snapshot.aircon.operation_mode == "heat"
+            # auto / other (おまかせ) follow the non-heating rules; in the cold season the scheduler's
+            # season guard rejects any switch to cool/dry, so these rules cannot start cooling in winter.
             current = snapshot.aircon.target_temperature
-            if (t < 19 if heating else t < 24 or di < 68):
+            if heating and t > 25:
+                if current is not None:
+                    command.target_temperature = current - 1
+                reasons.append("暖房で居住域が暖まりすぎているため段階的に設定温度を下げます")
+            elif (t < 19 if heating else t < 24 or di < 68):
                 if current is not None:
                     command.target_temperature = current + 1
                 command.air_direction = "lower" if heating else "horizontal"
@@ -246,7 +272,7 @@ class GeminiDecisionEngine:
                     command.mode = None
                     current = snapshot.aircon.target_temperature
                     command.target_temperature = min(30, max(18, current + 1)) if current is not None else None
-                    if current is None and snapshot.aircon.operation_mode in ("cool", "dry", "auto"):
+                    if current is None and snapshot.aircon.operation_mode in ("cool", "dry", "auto", "other"):
                         command.mode = "fan"
                     reasons.append("乳幼児の足元が冷えないよう、床付近が23℃未満のため設定温度を段階的に上げます")
                 reasons.append("乳幼児に配慮し、風を直接当てない水平風向と弱い風量にします")
@@ -271,4 +297,5 @@ class GeminiDecisionEngine:
                     command.air_purifier_airflow = command.air_purifier_airflow or volume
                 reasons.append("ペットに配慮し、空気清浄機で床付近の空気を循環させます")
         return AIControlDecision(should_change=any(v is not None for v in command.model_dump().values()),
-                                 commands=command, reasoning="。".join(reasons), user_message_ja="。".join(reasons))
+                                 commands=command, reasoning="。".join(reasons), user_message_ja="。".join(reasons),
+                                 source="rule")
