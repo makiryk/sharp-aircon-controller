@@ -60,6 +60,38 @@ def test_weather_keeps_last_value_across_one_missed_cycle():
         assert weather.fetch_weather(35.0, 139.0) is not None
 
 
+@pytest.mark.parametrize("elapsed,kept", [(60 * 60 + 5, True), (75 * 60, False)])
+def test_weather_stale_limit_covers_a_sleep_cycle(elapsed, kept):
+    responses = [httpx.Response(200, json=OPEN_METEO), httpx.Response(503)]
+    with handler_client(lambda r: responses.pop(0)), patch.object(weather.time, "monotonic") as clock:
+        clock.return_value = 0.0
+        weather.fetch_weather(35.0, 139.0)
+        clock.return_value = elapsed
+        assert (weather.fetch_weather(35.0, 139.0) is not None) is kept
+
+
+def test_weather_after_midnight_drops_yesterdays_daily_values(monkeypatch):
+    """A value fetched at 23:50 may be reused at 00:20, but its forecast high belongs to yesterday."""
+    day = {"now": datetime(2026, 11, 18, 23, 50, tzinfo=ai_engine.JST)}
+    monkeypatch.setattr(ai_engine, "current_time_jst", lambda: day["now"])
+    responses = [httpx.Response(200, json=OPEN_METEO), httpx.Response(503)]
+    with handler_client(lambda r: responses.pop(0)), patch.object(weather.time, "monotonic") as clock:
+        clock.return_value = 0.0
+        weather.fetch_weather(35.0, 139.0)
+        day["now"], clock.return_value = datetime(2026, 11, 19, 0, 20, tzinfo=ai_engine.JST), 30 * 60
+        stale = weather.fetch_weather(35.0, 139.0)
+    assert stale.temperature == 21.5 and stale.temp_max is None
+    assert weather.today_high() is None  # 11/18's high is not used on 11/19
+
+
+def test_weather_uses_the_forecast_date_for_the_high(monkeypatch):
+    monkeypatch.setattr(ai_engine, "current_time_jst", lambda: datetime(2026, 11, 19, 0, 0, 5, tzinfo=ai_engine.JST))
+    data = {**OPEN_METEO, "daily": {**OPEN_METEO["daily"], "time": ["2026-11-18"]}}  # request reached it before midnight
+    with handler_client(lambda r: httpx.Response(200, json=data)):
+        assert weather.fetch_weather(35.0, 139.0).temp_max is None
+    assert weather.today_high() is None
+
+
 def test_success_remembers_todays_high():
     with handler_client(lambda r: httpx.Response(200, json=OPEN_METEO)):
         weather.fetch_weather(35.0, 139.0)
@@ -100,7 +132,8 @@ def no_delay(monkeypatch):
     monkeypatch.setattr(ai_engine, "GEMINI_RETRY_DELAY_SECONDS", 0)
 
 
-@pytest.mark.parametrize("error", [status_error(503), status_error(500), httpx.ReadTimeout("timed out")])
+@pytest.mark.parametrize("error", [status_error(503), status_error(500), httpx.ConnectError("refused"),
+                                   httpx.ConnectTimeout("timed out")])
 async def test_gemini_retries_transient_errors_once(no_delay, error):
     engine = GeminiDecisionEngine(api_key="test")
     engine._request = AsyncMock(side_effect=[error, decision(mode="heat")])
@@ -108,7 +141,8 @@ async def test_gemini_retries_transient_errors_once(no_delay, error):
     assert result.commands.mode == "heat" and engine._request.await_count == 2
 
 
-@pytest.mark.parametrize("error", [status_error(429), status_error(400), ValueError("bad json")])
+@pytest.mark.parametrize("error", [status_error(429), status_error(400), ValueError("bad json"),
+                                   httpx.ReadTimeout("timed out")])  # a 30 s wait is not repeated
 async def test_gemini_does_not_retry_quota_or_bad_answers(no_delay, error):
     engine = GeminiDecisionEngine(api_key="test")
     engine._request = AsyncMock(side_effect=error)

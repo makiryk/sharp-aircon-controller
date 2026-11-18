@@ -22,13 +22,6 @@ def handler_client(handler):
                         lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
 
 
-@pytest.fixture(autouse=True)
-def clean_cache():
-    weather.clear_cache()
-    yield
-    weather.clear_cache()
-
-
 @pytest.mark.parametrize("value,expected", [("100-0001", "1000001"), ("1000001", "1000001"),
                                             ("１００−0001".replace("−", "-"), "1000001"),
                                             ("100-001", None), ("abcdefg", None), ("", None), (None, None)])
