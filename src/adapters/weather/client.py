@@ -6,6 +6,7 @@ import logging
 import math
 import re
 import time
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -19,9 +20,13 @@ ZIPCLOUD_URL = "https://zipcloud.ibsnet.co.jp/api/search"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 WEATHER_TTL_SECONDS = 15 * 60
-MAX_STALE_SECONDS = 30 * 60  # 一時的な失敗では、直前の値をここまで使い続ける
+# 一時的な失敗では、直前の値をここまで使い続ける。自動運転は 30 分（就寝時 60 分）ごとなので、
+# 1 回分の失敗を前回の値でしのげる長さにする（30 分だと前回の値がほぼ必ず期限切れになっていた）。
+MAX_STALE_SECONDS = 75 * 60
 FAILURE_TTL_SECONDS = 60     # 失敗後はこの間再試行しない（毎秒のアクセスを防ぐ）
-TIMEOUT_SECONDS = 5.0
+TIMEOUT_SECONDS = 5.0        # 郵便番号の検索
+WEATHER_TIMEOUT = httpx.Timeout(10.0, connect=10.0)  # 2026-11-17〜18 に TLS の接続が 5 秒で切れ続けた
+WEATHER_ATTEMPTS = 2         # 接続エラー（TLS のタイムアウトなど）は 1 回だけやり直す
 
 # WMO weather code → 日本語名
 WEATHER_NAMES = {
@@ -35,6 +40,9 @@ WEATHER_NAMES = {
 
 # (lat, lon) -> (取得時刻 monotonic, OutdoorWeather or None, 次に再試行してよい時刻 monotonic)
 _weather_cache: dict = {}
+# JST の日付 -> その日に最後に取れた予報の最高気温（季節の判定用。現在地は 1 か所の前提）
+_today_high: dict = {}
+JST = timezone(timedelta(hours=9), name="JST")
 
 
 def weather_name(code: Optional[int]) -> str:
@@ -156,20 +164,45 @@ def fetch_weather(lat: float, lon: float) -> Optional[OutdoorWeather]:
               "current": "temperature_2m,relative_humidity_2m,weather_code,apparent_temperature,precipitation,wind_speed_10m",
               "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"}
     result = None
-    try:
-        with httpx.Client(timeout=TIMEOUT_SECONDS) as client:
-            response = client.get(OPEN_METEO_URL, params=params)
-            response.raise_for_status()
-            result = _parse_weather(response.json())
-    except (httpx.HTTPError, ValueError, AttributeError) as exc:
-        logger.warning("天気の取得に失敗しました: %s", exc)
+    for attempt in range(1, WEATHER_ATTEMPTS + 1):
+        try:
+            with httpx.Client(timeout=WEATHER_TIMEOUT) as client:
+                response = client.get(OPEN_METEO_URL, params=params)
+                response.raise_for_status()
+                result = _parse_weather(response.json())
+            break
+        except httpx.TransportError as exc:  # connect / TLS handshake / read timeouts: worth one more try
+            if attempt < WEATHER_ATTEMPTS:
+                continue
+            logger.warning("天気の取得に失敗しました: %s", exc)
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            logger.warning("天気の取得に失敗しました: %s", exc)
+            break
     if result is not None:
         _weather_cache[key] = (now, result, 0.0)
+        if result.temp_max is not None:
+            remember_today_high(result.temp_max)
         return result
     previous = cached[1] if cached and cached[1] is not None and now - cached[0] < MAX_STALE_SECONDS else None
     _weather_cache[key] = (cached[0] if previous else now, previous, now + FAILURE_TTL_SECONDS)
     return previous
 
 
+def _today_jst() -> date:
+    return datetime.now(JST).date()
+
+
+def remember_today_high(temp_max: float, day: Optional[date] = None) -> None:
+    """Keep today's forecast high: it does not change within the day, so the season stays stable
+    even while the weather API is failing."""
+    _today_high.clear()
+    _today_high[day or _today_jst()] = temp_max
+
+
+def today_high(day: Optional[date] = None) -> Optional[float]:
+    return _today_high.get(day or _today_jst())
+
+
 def clear_cache() -> None:
     _weather_cache.clear()
+    _today_high.clear()

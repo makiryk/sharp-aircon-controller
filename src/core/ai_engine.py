@@ -1,4 +1,5 @@
 """Gemini JSON inference with deterministic spatial comfort fallback."""
+import asyncio
 import json
 import logging
 import math
@@ -116,6 +117,18 @@ def validate_commands(command):
         raise ValueError("Non-finite temperature")
 
 
+# 503（混雑）が 11/7〜19 に 75 回あり、判断の約 8% が内蔵ルールになっていた。5xx と接続エラーだけ 1 回やり直す。
+# 429（無料枠の上限）はやり直しても通らず枠を減らすだけなので、すぐ内蔵ルールへ切り替える。
+GEMINI_ATTEMPTS = 2
+GEMINI_RETRY_DELAY_SECONDS = 3.0
+
+
+def _transient(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500
+    return isinstance(exc, httpx.TransportError)
+
+
 class GeminiDecisionEngine:
     def __init__(self, api_key: Optional[str] = None, mock_mode: bool = False,
                  model_name: Optional[str] = None):
@@ -127,10 +140,16 @@ class GeminiDecisionEngine:
         if isinstance(user_preference, UserFeedback):
             user_preference = user_preference.model_dump()
         if self.api_key and not self.mock_mode:
-            try:
-                return await self._request(snapshot, user_preference)
-            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-                logger.warning("Gemini推論に失敗したためルールベース推論を使用します")
+            for attempt in range(1, GEMINI_ATTEMPTS + 1):
+                try:
+                    return await self._request(snapshot, user_preference)
+                except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+                    if attempt < GEMINI_ATTEMPTS and _transient(exc):
+                        logger.info("Gemini が一時的に応答しないため %s 秒後に再試行します: %s", GEMINI_RETRY_DELAY_SECONDS, exc)
+                        await asyncio.sleep(GEMINI_RETRY_DELAY_SECONDS)
+                        continue
+                    logger.warning("Gemini推論に失敗したためルールベース推論を使用します")
+                    break
         return self._fallback(snapshot, user_preference)
 
     async def _request(self, snapshot, user_preference):
