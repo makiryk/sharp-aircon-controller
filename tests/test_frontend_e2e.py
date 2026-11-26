@@ -1,5 +1,7 @@
 import pytest
-from playwright.async_api import async_playwright
+
+# 公開中のサイトを実ブラウザで開く確認。playwright（とブラウザ）を入れた環境でだけ動かす
+async_playwright = pytest.importorskip("playwright.async_api").async_playwright
 
 @pytest.mark.asyncio
 async def test_frontend_tabs_and_buttons():

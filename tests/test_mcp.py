@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -81,9 +82,11 @@ async def test_rejected_control(server, values):
 
 
 @pytest.mark.parametrize("entry", [["-m", "src.mcp.server"], ["src/mcp/server.py"]])
-async def test_stdio_real_client_handshake(entry):
+async def test_stdio_real_client_handshake(entry, tmp_path):
     root = Path(__file__).resolve().parents[1]
-    params = StdioServerParameters(command=sys.executable, args=[*entry,"--mock"], cwd=str(root))
+    # 実データの data/layout.json（部屋の数は利用者が変える）ではなく、同梱の見本の間取りで動かす
+    env = {**os.environ, "LAYOUT_FILE_PATH": str(tmp_path / "layout.json")}
+    params = StdioServerParameters(command=sys.executable, args=[*entry,"--mock"], cwd=str(root), env=env)
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()

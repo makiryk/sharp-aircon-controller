@@ -39,7 +39,8 @@ class Settings(BaseModel):
     decision_log_path: str = os.getenv("DECISION_LOG_PATH", "")
     decision_log_max_bytes: int = int(os.getenv("DECISION_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
 
-    layout_file_path: Path = PROJECT_ROOT / "data" / "layout.json"
+    # 間取りファイル。無ければ layout_example_path を使う（テストは LAYOUT_FILE_PATH で実データから切り離す）
+    layout_file_path: Path = Path(os.getenv("LAYOUT_FILE_PATH") or PROJECT_ROOT / "data" / "layout.json")
     layout_example_path: Path = PROJECT_ROOT / "data" / "layout.example.json"
 
 settings = Settings()
