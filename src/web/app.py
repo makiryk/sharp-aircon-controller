@@ -23,7 +23,9 @@ from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
 
 STATIC = Path(__file__).parent / "static"
-SAFE_ERROR = re.compile(r"[A-Za-z][A-Za-z ]{0,79}")
+# Older lines kept str(exc); pass on only our fixed messages or a bare exception type name.
+SAFE_ERROR = re.compile(r"Aircon command rejected|Air purifier command rejected|Air purifier state unavailable"
+                        r"|[A-Z][A-Za-z]{0,40}(Error|Exception|Timeout)")
 logger = logging.getLogger(__name__)
 
 

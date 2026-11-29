@@ -107,6 +107,8 @@ class ReviewBudget:
 
     def remaining(self) -> int:
         self._roll()
+        if self._unsaved:
+            self._save()  # retry: once the state file can be written again, reviews resume
         return 0 if self.stopped() or self._unsaved else max(0, self.max_per_day - self.count)
 
     def take(self) -> bool:

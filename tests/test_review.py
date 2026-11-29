@@ -455,3 +455,47 @@ async def test_limit_after_a_failed_first_model_names_the_model_that_was_called(
                                        budget=ReviewBudget(1, tmp_path / "s.json")).review({})
     assert (outcome.status, outcome.model, outcome.error) == ("limit", "m1", "HTTP 503")
     assert outcome.elapsed_ms is not None
+
+
+# ---------------- fixes after the second cross-review ----------------
+
+async def test_a_stop_during_the_read_back_still_wins(review_on):
+    s = warm()
+    ctl = setup(s, decision(target_temperature=27))
+
+    def read_back(ip):
+        ctl.set_auto_control(False)  # the stop API does not take the controller lock
+        return s.aircon
+    ctl.echonet_client.get_aircon_state.side_effect = read_back
+    await ctl.run_once(automatic=True)
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert records(review_on)[-1]["message_ja"] == "自動運転が止められたため、操作しません"
+
+
+async def test_a_stop_and_restart_during_review_discards_the_old_decision():
+    ctl = setup(warm(), decision(target_temperature=27))
+
+    async def stop_and_restart(context):
+        ctl.set_auto_control(False)
+        ctl.set_auto_control(True)
+        return ReviewOutcome(status="ok", verdict="approve", model="m", reasoning="r", user_message_ja="u")
+    ctl.review_engine.review = AsyncMock(side_effect=stop_and_restart)
+    await ctl.run_once(automatic=True)
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+def test_only_our_fixed_error_messages_are_kept():
+    from src.core.scheduler import error_text
+    assert error_text(RuntimeError("Aircon command rejected")) == "Aircon command rejected"
+    assert error_text(RuntimeError("Failed for token secret")) == "RuntimeError"
+    assert error_text(OSError("192.168.10.5 unreachable")) == "OSError"
+
+
+def test_budget_resumes_once_the_state_file_can_be_written_again(tmp_path):
+    folder = tmp_path / "data"
+    folder.write_text("not a folder yet", encoding="utf-8")
+    budget = ReviewBudget(10, folder / "review_state.json")
+    assert not budget.take()
+    folder.unlink()
+    assert budget.remaining() == 9  # the call counted while unsaved is kept
+    assert json.loads((folder / "review_state.json").read_text(encoding="utf-8"))["count"] == 1

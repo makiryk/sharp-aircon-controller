@@ -89,6 +89,7 @@ class _PendingUnit:
     markers: Tuple[Any, Any]
     purifier_marker: Any
     layout: Any
+    generation: int
     context: Dict[str, Any] = field(default_factory=dict)
     review: Optional[ReviewOutcome] = None
 
@@ -97,12 +98,15 @@ def _set_commands(command: AirconControlCommand) -> dict:
     return {k: v for k, v in command.model_dump().items() if v not in (None, "keep")}
 
 
+# The only error texts the decision log keeps verbatim: the fixed messages _write raises itself.
+KNOWN_ERRORS = frozenset({"Aircon command rejected", "Air purifier command rejected", "Air purifier state unavailable"})
+
+
 def error_text(exc: Exception) -> str:
-    """What the decision log may keep of an error: our own short RuntimeError messages ("Aircon command
-    rejected"), otherwise the type only (an OSError text may carry addresses)."""
-    if type(exc) is RuntimeError:
-        return str(exc)[:120]
-    return type(exc).__name__
+    """What the decision log may keep of an error: one of our fixed messages, otherwise the type only
+    (any other text, e.g. an OSError's, may carry addresses or worse)."""
+    text = str(exc)
+    return text if type(exc) is RuntimeError and text in KNOWN_ERRORS else type(exc).__name__
 
 
 def _dropped_fields(before: AirconControlCommand, after: AirconControlCommand) -> List[str]:
@@ -127,10 +131,13 @@ class AutoAirconController:
         self.last_decisions: Dict[str, AIControlDecision] = {}
         self._last_control_snapshots: Dict[str, ClimateSpatialSnapshot] = {}
         self.auto_control_enabled: bool = True
+        # Bumped on every stop/start, so a decision made before a stop is never written after it
+        self.auto_control_generation: int = 0
         self._lock = asyncio.Lock()
 
     def set_auto_control(self, enabled: bool) -> bool:
         self.auto_control_enabled = enabled
+        self.auto_control_generation += 1
         return self.auto_control_enabled
 
     @property
@@ -288,7 +295,7 @@ class AutoAirconController:
         purifier = snapshot.air_purifier
         unit = _PendingUnit(snapshot, key, proposal, effective, triggers, skip, self._markers(key),
                             self.last_change_times.get(purifier_key(purifier)) if purifier else None,
-                            self.aggregator.layout)
+                            self.aggregator.layout, self.auto_control_generation)
         if skip is None:
             unit.context = self._review_context(unit)
         return unit
@@ -344,6 +351,9 @@ class AutoAirconController:
                        "min_mode_change_interval_seconds": guard.min_mode_change_interval_seconds},
         }
 
+    def _still_automatic(self, unit: _PendingUnit) -> bool:
+        return self.auto_control_enabled and self.auto_control_generation == unit.generation
+
     async def _device_unchanged(self, snapshot: ClimateSpatialSnapshot) -> bool:
         """Read the unit again right before writing: a remote control, the maker's app or another process
         may have changed it while the review was pending (spec 5.5). A failed read counts as changed."""
@@ -368,7 +378,7 @@ class AutoAirconController:
             status, reason = review.status, (None if review.status == "ok" else review.status)
         decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
                                      reasoning="", user_message_ja="", source="review")
-        if not self.auto_control_enabled:
+        if not self._still_automatic(unit):
             reason = "auto_off"
         elif self._markers(key) != unit.markers or self.aggregator.layout is not unit.layout:
             status, reason = "stale_state", "stale_state"
@@ -401,6 +411,11 @@ class AutoAirconController:
             self._drop(decision, PURIFIER_FIELDS, "空気清浄機はこの間に操作されたため変更しません")
         if decision.should_change and not await self._device_unchanged(snapshot):
             status, reason = "stale_state", "stale_state"
+            decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
+                                         reasoning="", user_message_ja="", source="review")
+        if decision.should_change and not self._still_automatic(unit):
+            # set_auto_control does not take the lock: a stop during the read-back above must still win.
+            reason = "auto_off"
             decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
                                          reasoning="", user_message_ja="", source="review")
         message = MESSAGES.get(reason) if reason else None
