@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import logging
 import math
+import re
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -14,12 +15,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.adapters.weather.client import fetch_weather, lookup_postal_code, normalize_postal
+from src.config import settings
+from src.core.decision_log import MAX_LIMIT as MAX_DECISIONS, read_decisions
 from src.core.interface_service import InterfaceService, build_interface_controller, layout_path
-from src.core.scheduler import AutoAirconController
+from src.core.scheduler import KNOWN_ERRORS, AutoAirconController
 from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
 
 STATIC = Path(__file__).parent / "static"
+# Older lines kept str(exc); pass on only our fixed messages (KNOWN_ERRORS) or a bare exception type name.
+SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,60}(Error|error|Exception|Timeout)|Exception")
 logger = logging.getLogger(__name__)
 
 
@@ -105,6 +110,21 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
     @app.get("/api/status")
     async def status():
         return await service.status()
+
+    @app.get("/api/decisions")
+    async def decisions(limit: int = 50, device: Optional[str] = None):
+        """自動制御の判断の記録（新しい順）と、レビューの状態（docs/ai_decision_spec.md 5.6）。"""
+        controller = service.controller
+        if device is not None and device not in {d.id for d in controller.aggregator.layout.devices}:
+            raise ValueError("間取りにない機器です")
+        if not 1 <= limit <= MAX_DECISIONS:
+            raise ValueError(f"limit は 1〜{MAX_DECISIONS} で指定してください")
+        records = await asyncio.to_thread(read_decisions, settings.decision_log_path, limit, device)
+        for record in records:  # older lines may hold a raw exception text (addresses); keep only a plain label
+            error = record.get("error")
+            if isinstance(error, str) and error not in KNOWN_ERRORS and not SAFE_TYPE_NAME.fullmatch(error):
+                record["error"] = "error"
+        return {"records": records, "review": controller.review_status()}
 
     @app.post("/api/aircon/control")
     async def control(command: AirconControlCommand, device_id: Optional[str] = None):

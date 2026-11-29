@@ -5,19 +5,44 @@ import logging
 import math
 import re
 import unicodedata
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from src.config import settings
 from src.core.aggregator import ClimateAggregator
-from src.core.ai_engine import JST, GeminiDecisionEngine, is_sleep_time
+from src.core import ai_engine as ai_engine_module
+from src.core.ai_engine import JST, GeminiDecisionEngine, is_sleep_time, season_context, time_context
+from src.core.decision_log import read_decisions
+from src.core.review_engine import GeminiReviewEngine, ReviewOutcome
 from src.core.season import is_cold_season
 from src.core.safety_guard import SafetyGuard
 from src.adapters.echonet.client import EchonetClient
 from src.domain.climate import AirconState, AirPurifierState, ClimateSpatialSnapshot
-from src.domain.aircon import AIControlDecision
+from src.domain.aircon import AIControlDecision, AirconControlCommand
 
 logger = logging.getLogger(__name__)
+
+# Comfort band of the human zone (docs/ai_decision_spec.md 1.1 and 5.3): outside it the proposal is
+# treated as "uncertain" and reviewed even if the first stage saw no reason to change.
+COMFORT_DI_LOW, COMFORT_DI_HIGH = 60.0, 75.0
+TEMP_SHIFT_FOR_REVIEW = 1.5
+FORCED_HEAT_FIELDS = ("power", "mode", "target_temperature", "air_direction")
+
+MESSAGES = {
+    "no_need": "迷いがなく変更もないため、レビューしませんでした",
+    "waiting": "変更間隔の待機中のため、レビューせず現状を維持します",
+    "stale": "エアコンの最新状態を取得できないため、レビューせず現状を維持します",
+    "no_key": "レビュー用のキーが設定されていないため、操作しません",
+    "limit": "1日のレビューの上限に達したため、操作しません",
+    "failed": "レビューに失敗したため、操作しません",
+    "stale_state": "レビューの間に機器が操作されたため、今回は操作しません",
+    "reject": "レビューで見送りと判断したため、操作しません",
+    "approve_no_change": "レビューで現状維持が妥当と判断したため、操作しません",
+    "guarded": "レビューの結果は安全装置の条件により見送りました",
+    "auto_off": "自動運転が止められたため、操作しません",
+}
+PURIFIER_FIELDS = ("air_purifier_airflow", "purifier_humidification", "purifier_mode")
 
 
 def aircon_key(aircon: AirconState) -> str:
@@ -52,12 +77,50 @@ def select_room_snapshots(snapshots, room):
     return selected
 
 
+@dataclass
+class _PendingUnit:
+    """One unit between the proposal (under the lock) and the final write (under the lock again)."""
+    snapshot: ClimateSpatialSnapshot
+    key: str
+    proposal: AIControlDecision
+    effective: AIControlDecision
+    triggers: List[str]
+    skip: Optional[str]
+    markers: Tuple[Any, Any]
+    purifier_marker: Any
+    layout: Any
+    generation: int
+    context: Dict[str, Any] = field(default_factory=dict)
+    review: Optional[ReviewOutcome] = None
+
+
+def _set_commands(command: AirconControlCommand) -> dict:
+    return {k: v for k, v in command.model_dump().items() if v not in (None, "keep")}
+
+
+# The only error texts the decision log keeps verbatim: the fixed messages _write raises itself.
+KNOWN_ERRORS = frozenset({"Aircon command rejected", "Air purifier command rejected", "Air purifier state unavailable"})
+
+
+def error_text(exc: Exception) -> str:
+    """What the decision log may keep of an error: one of our fixed messages, otherwise the type only
+    (any other text, e.g. an OSError's, may carry addresses or worse)."""
+    text = str(exc)
+    return text if type(exc) is RuntimeError and text in KNOWN_ERRORS else type(exc).__name__
+
+
+def _dropped_fields(before: AirconControlCommand, after: AirconControlCommand) -> List[str]:
+    return [k for k, v in before.model_dump().items() if v not in (None, "keep") and getattr(after, k) is None]
+
+
 class AutoAirconController:
     """Each aircon is decided and written independently, with its own anti-chattering interval."""
 
     def __init__(self, aggregator: ClimateAggregator, ai_engine: GeminiDecisionEngine,
-                 safety_guard: SafetyGuard, echonet_client: EchonetClient):
+                 safety_guard: SafetyGuard, echonet_client: EchonetClient,
+                 review_engine: Optional[GeminiReviewEngine] = None):
         self.aggregator, self.ai_engine = aggregator, ai_engine
+        self.review_engine = review_engine
         self.safety_guard = safety_guard if safety_guard is not None else SafetyGuard(
             min_change_interval_seconds=settings.min_change_interval_seconds)
         self.echonet_client = echonet_client
@@ -68,10 +131,13 @@ class AutoAirconController:
         self.last_decisions: Dict[str, AIControlDecision] = {}
         self._last_control_snapshots: Dict[str, ClimateSpatialSnapshot] = {}
         self.auto_control_enabled: bool = True
+        # Bumped on every stop/start, so a decision made before a stop is never written after it
+        self.auto_control_generation: int = 0
         self._lock = asyncio.Lock()
 
     def set_auto_control(self, enabled: bool) -> bool:
         self.auto_control_enabled = enabled
+        self.auto_control_generation += 1
         return self.auto_control_enabled
 
     @property
@@ -111,7 +177,22 @@ class AutoAirconController:
         if not any(v is not None for v in command.model_dump().values()):
             decision.should_change = False
 
-    async def run_all(self, force=False, dry_run=False, user_feedback=None) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
+    def review_mode(self, automatic=False, force=False, dry_run=False, user_feedback=None) -> bool:
+        """Only the automatic loop is reviewed; any request made by a person (Web UI, MCP, Alexa, CLI) is
+        applied as before (spec 5.1). `automatic` is set by start_loop alone, never inferred."""
+        return (settings.review_enabled and automatic and not force and not dry_run and user_feedback is None)
+
+    def review_status(self) -> dict:
+        engine = self.review_engine
+        return {"enabled": settings.review_enabled, "configured": bool(engine and engine.configured),
+                "model": engine.model if engine else None,
+                "remaining_today": engine.budget.remaining() if engine else None,
+                "max_per_day": engine.budget.max_per_day if engine else None}
+
+    async def run_all(self, force=False, dry_run=False, user_feedback=None,
+                      automatic=False) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
+        if self.review_mode(automatic, force, dry_run, user_feedback):
+            return await self._run_all_reviewed()
         async with self._lock:
             snapshots = await self.aggregator.collect_snapshots()
             room = user_feedback.get("room") if isinstance(user_feedback, dict) else getattr(user_feedback, "room", None)
@@ -129,15 +210,282 @@ class AutoAirconController:
                 raise errors[0]
             return results
 
-    async def run_once(self, force=False, dry_run=False, user_feedback=None) -> Tuple[ClimateSpatialSnapshot, AIControlDecision]:
+    async def _run_all_reviewed(self) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
+        """Propose under the lock, review outside it (manual control is never kept waiting), then take the
+        lock again and write only if nobody changed the unit meanwhile (spec 5.5)."""
+        pending, errors = [], []
+        generation = self.auto_control_generation  # before anything is read: a stop from here on wins
+        async with self._lock:
+            snapshots = await self.aggregator.collect_snapshots()
+            for snapshot in snapshots:
+                try:
+                    pending.append(await self._propose(snapshot, generation))
+                except Exception as exc:  # one failing unit must not stop the others
+                    logger.warning("エアコン %s の提案に失敗: %s", aircon_key(snapshot.aircon), exc)
+                    errors.append(exc)
+        for unit in pending:
+            if unit.skip is None and not self._still_automatic(unit):
+                unit.skip = "auto_off"  # stopped meanwhile: the result would be discarded, so do not pay for it
+            if unit.skip is None:
+                try:
+                    unit.review = await self.review_engine.review(unit.context)
+                except Exception as exc:  # an unexpected error is a failed review, never a write
+                    logger.warning("エアコン %s のレビューで想定外のエラー: %s", unit.key, type(exc).__name__)
+                    unit.review = ReviewOutcome(status="failed", error=type(exc).__name__)
+        results = []
+        async with self._lock:
+            for unit in pending:
+                try:
+                    results.append((unit.snapshot, await self._finish(unit)))
+                except Exception as exc:
+                    logger.warning("エアコン %s の制御に失敗: %s", unit.key, exc)
+                    errors.append(exc)
+            if results:
+                self.last_snapshot, self.last_decision = results[0]
+        if errors:
+            raise errors[0]
+        return results
+
+    def _markers(self, key: str):
+        """What a write made meanwhile by this process changes (service.control records its writes)."""
+        return (self.last_change_times.get(key), self.last_mode_change_times.get(key))
+
+    def _review_triggers(self, snapshot: ClimateSpatialSnapshot, key: str, proposal: AIControlDecision,
+                         effective: AIControlDecision) -> List[str]:
+        """Reasons to treat the proposal as uncertain, judged by code as well as by the model (spec 5.3).
+        A unit that is off and stays off is not reviewed for the room's numbers alone (it would spend the
+        daily budget every cycle while nobody is home)."""
+        triggers = []
+        if proposal.uncertain:
+            triggers.append("一次判断が迷うと答えた")
+        if not snapshot.aircon.is_on and not effective.should_change:
+            return triggers
+        di = snapshot.human_zone_di
+        if math.isfinite(di) and di > 0 and not COMFORT_DI_LOW <= di <= COMFORT_DI_HIGH:
+            triggers.append(f"居住域の不快指数 {di:.1f} が快適域（{COMFORT_DI_LOW:.0f}〜{COMFORT_DI_HIGH:.0f}）の外")
+        previous = self._last_control_snapshots.get(key)
+        if previous is not None:
+            shift = snapshot.human_zone_temp - previous.human_zone_temp
+            if math.isfinite(shift) and abs(shift) >= TEMP_SHIFT_FOR_REVIEW:
+                triggers.append(f"前回の操作から居住域の温度が {shift:+.1f}℃ 動いた")
+        return triggers
+
+    async def _propose(self, snapshot: ClimateSpatialSnapshot, generation: int) -> _PendingUnit:
+        key = aircon_key(snapshot.aircon)
+        proposal = (await self.ai_engine.evaluate_climate(snapshot)).model_copy(deep=True)
+        effective, forced = self._guard(proposal.model_copy(deep=True), snapshot, key, False)
+        if not forced:
+            # The season guard is a rule about the room, not about the proposal: a proposal that already says
+            # "heat" (or "off") must not keep a cold room cooling when the review then fails or rejects.
+            blank = AIControlDecision(should_change=False, commands=AirconControlCommand(),
+                                      reasoning="", user_message_ja="", source="season_guard")
+            guarded, forced = self._guard(blank, snapshot, key, False)
+            if forced:
+                effective = guarded
+        triggers = self._review_triggers(snapshot, key, proposal, effective)
+        if forced:
+            skip = "season_forced"
+        elif snapshot.aircon.stale:
+            skip = "stale"
+        elif self._recently_changed(key) or self._mode_recently_changed(key):
+            skip = "waiting"
+        elif not effective.should_change and not triggers:
+            skip = "no_need"
+        elif self.review_engine is None or not self.review_engine.configured:
+            skip = "no_key"
+        else:
+            skip = None
+        purifier = snapshot.air_purifier
+        unit = _PendingUnit(snapshot, key, proposal, effective, triggers, skip, self._markers(key),
+                            self.last_change_times.get(purifier_key(purifier)) if purifier else None,
+                            self.aggregator.layout, generation)
+        if skip is None:
+            unit.context = self._review_context(unit)
+        return unit
+
+    def _review_context(self, unit: _PendingUnit) -> dict:
+        snapshot, key = unit.snapshot, unit.key
+        history = read_decisions(settings.decision_log_path, settings.review_history_records, key)
+        now = ai_engine_module.current_time_jst()
+        trend = None
+        for record in history:  # newest first: the oldest record within 3 hours is the baseline
+            room = record.get("room") or {}
+            try:
+                age = now - datetime.fromisoformat(record["ts"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            temp, di = room.get("temp"), room.get("di")
+            if (timedelta(0) <= age <= timedelta(hours=3) and isinstance(temp, (int, float))
+                    and math.isfinite(temp)):
+                trend = {"since": record["ts"], "temp_change": round(snapshot.human_zone_temp - temp, 1),
+                         "di_change": (round(snapshot.human_zone_di - di, 1)
+                                       if isinstance(di, (int, float)) and math.isfinite(di) else None)}
+
+        def minutes_since(value):
+            return round((datetime.now(timezone.utc) - value).total_seconds() / 60) if value else None
+
+        snapshot_data = asdict(snapshot)
+        household = snapshot.household.model_dump() if snapshot.household else None
+        if household:
+            household.pop("notes", None)  # free text stays out of the reviewer's reasoning (spec 5.4)
+        snapshot_data["household"] = household
+        snapshot_data["outdoor_weather"] = asdict(snapshot.outdoor_weather) if snapshot.outdoor_weather else None
+        guard = self.safety_guard
+        notes = unit.effective.reasoning[len(unit.proposal.reasoning):] if unit.effective.reasoning.startswith(
+            unit.proposal.reasoning) else ""
+        return {
+            "snapshot": snapshot_data, **time_context(), **season_context(snapshot),
+            "proposal": {"source": unit.proposal.source, "should_change": unit.proposal.should_change,
+                         "uncertain": unit.proposal.uncertain,
+                         "commands": _set_commands(unit.proposal.commands) if unit.proposal.should_change else {},
+                         "reasoning": unit.proposal.reasoning},
+            "commands_after_safety": _set_commands(unit.effective.commands),
+            "dropped_by_safety": _dropped_fields(unit.proposal.commands, unit.effective.commands)
+            if unit.proposal.should_change else [],
+            "safety_notes": [n for n in notes.split("。") if n.strip()],
+            "triggers": unit.triggers,
+            "history": [{k: r.get(k) for k in ("ts", "state", "room", "outdoor", "commands", "written")}
+                        for r in history],
+            "trend_3h": trend,
+            "minutes_since_last_write": minutes_since(self.last_change_times.get(key)),
+            "minutes_since_last_mode_change": minutes_since(self.last_mode_change_times.get(key)),
+            "limits": {"cool_target_range": list(guard.cool_temp_range), "heat_target_range": list(guard.heat_temp_range),
+                       "min_change_interval_seconds": guard.min_change_interval_seconds,
+                       "min_mode_change_interval_seconds": guard.min_mode_change_interval_seconds},
+        }
+
+    def _still_automatic(self, unit: _PendingUnit) -> bool:
+        return self.auto_control_enabled and self.auto_control_generation == unit.generation
+
+    async def _device_unchanged(self, snapshot: ClimateSpatialSnapshot) -> bool:
+        """Read the unit again right before writing: a remote control, the maker's app or another process
+        may have changed it while the review was pending (spec 5.5). A failed read counts as changed."""
+        before = snapshot.aircon
+        try:
+            now = await asyncio.to_thread(self.echonet_client.get_aircon_state,
+                                          before.ip_address or settings.sharp_aircon_ip)
+        except Exception as exc:
+            logger.info("書き込み前の状態の読み直しに失敗: %s", type(exc).__name__)
+            return False
+        fields = ("is_on", "operation_mode", "target_temperature", "air_volume")
+        return all(getattr(now, f, None) == getattr(before, f) for f in fields)
+
+    async def _finish(self, unit: _PendingUnit) -> AIControlDecision:
+        """Build the final decision from the review, check it again, write it and log the whole path."""
+        snapshot, key, review = unit.snapshot, unit.key, unit.review
+        if unit.skip == "no_key":
+            status, reason = "no_key", "no_key"
+        elif unit.skip:
+            status, reason = "skipped", unit.skip
+        else:
+            status, reason = review.status, (None if review.status == "ok" else review.status)
+        decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
+                                     reasoning="", user_message_ja="", source="review")
+        if not self._still_automatic(unit):
+            reason = "auto_off"
+        elif self._markers(key) != unit.markers or self.aggregator.layout is not unit.layout:
+            status, reason = "stale_state", "stale_state"
+        elif unit.skip == "season_forced":
+            # A safety rule, not a judgement: only the heating switch itself goes out without review.
+            decision = unit.effective.model_copy(deep=True)
+            for name in decision.commands.model_dump():
+                if name not in FORCED_HEAT_FIELDS:
+                    setattr(decision.commands, name, None)
+            decision.source = "season_guard"
+        elif review is not None and review.status == "ok" and review.verdict == "approve" \
+                and not unit.proposal.should_change:
+            reason = "approve_no_change"
+            decision.reasoning, decision.user_message_ja = review.reasoning, MESSAGES["approve_no_change"]
+        elif review is not None and review.status == "ok" and review.verdict in ("approve", "modify"):
+            commands = (unit.proposal.commands if review.verdict == "approve" else review.commands).model_copy(deep=True)
+            decision = AIControlDecision(
+                should_change=any(v not in (None, "keep") for v in commands.model_dump().values()),
+                commands=commands, reasoning=review.reasoning, user_message_ja=review.user_message_ja, source="review")
+            decision, _ = self._guard(decision, snapshot, key, False)
+            if not decision.should_change:
+                reason = "guarded"
+                decision.user_message_ja = MESSAGES["guarded"]
+        elif review is not None and review.status == "ok":
+            reason = "reject"
+            decision.reasoning, decision.user_message_ja = review.reasoning, review.user_message_ja
+        purifier = snapshot.air_purifier
+        if purifier and self.last_change_times.get(purifier_key(purifier)) != unit.purifier_marker:
+            # Another unit (or a person) changed the shared purifier meanwhile; leave it, but not the aircon.
+            self._drop(decision, PURIFIER_FIELDS, "空気清浄機はこの間に操作されたため変更しません")
+        if decision.should_change and not await self._device_unchanged(snapshot):
+            status, reason = "stale_state", "stale_state"
+            decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
+                                         reasoning="", user_message_ja="", source="review")
+        if decision.should_change and not self._still_automatic(unit):
+            # set_auto_control does not take the lock: a stop during the read-back above must still win.
+            reason = "auto_off"
+            decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
+                                         reasoning="", user_message_ja="", source="review")
+        message = MESSAGES.get(reason) if reason else None
+        if reason in ("stale_state", "auto_off"):
+            decision.user_message_ja = message
+        if message and not decision.user_message_ja:
+            decision.user_message_ja = message
+        if not decision.reasoning:
+            decision.reasoning = message or decision.user_message_ja
+        extra = {
+            "proposal": {"source": unit.proposal.source, "should_change": unit.proposal.should_change,
+                         "uncertain": unit.proposal.uncertain, "triggers": unit.triggers,
+                         "commands": _set_commands(unit.proposal.commands) if unit.proposal.should_change else {},
+                         "reasoning": unit.proposal.reasoning[:600]},
+            "review": {"status": status, "skip_reason": unit.skip},
+            "message_ja": decision.user_message_ja,
+        }
+        if review is not None:
+            extra["review"].update(model=review.model, verdict=review.verdict, elapsed_ms=review.elapsed_ms,
+                                   reasoning=(review.reasoning or "")[:600], error=review.error)
+        written, skipped = False, []
+        try:
+            written = await self._write(decision, snapshot, key, False, still_ok=lambda: self._still_automatic(unit),
+                                        skipped=skipped)
+        except Exception as exc:
+            self._log_decision(snapshot, decision, key, False, False, None, written, error=error_text(exc),
+                               extra=extra)
+            raise
+        if skipped:  # stopped while writing: log what was really sent, not what was meant
+            if "aircon" in skipped:
+                decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
+                                             reasoning=MESSAGES["auto_off"], user_message_ja=MESSAGES["auto_off"],
+                                             source=decision.source)
+            else:
+                self._drop(decision, PURIFIER_FIELDS, "自動運転が止められたため空気清浄機は変更しません")
+                decision.user_message_ja += "（自動運転が止められたため、空気清浄機は変更していません）"
+            extra["message_ja"] = decision.user_message_ja
+        self._log_decision(snapshot, decision, key, False, False, None, written, extra=extra)
+        self.last_decisions[key] = decision
+        return decision
+
+    async def run_once(self, force=False, dry_run=False, user_feedback=None,
+                       automatic=False) -> Tuple[ClimateSpatialSnapshot, AIControlDecision]:
         """Run every unit; return the first unit's result (single-aircon compatible)."""
-        return (await self.run_all(force=force, dry_run=dry_run, user_feedback=user_feedback))[0]
+        return (await self.run_all(force=force, dry_run=dry_run, user_feedback=user_feedback,
+                                   automatic=automatic))[0]
 
     async def _run_unit(self, snapshot: ClimateSpatialSnapshot, force: bool, dry_run: bool, user_feedback=None) -> AIControlDecision:
         key = aircon_key(snapshot.aircon)
         decision = await self.ai_engine.evaluate_climate(snapshot, **({"user_preference": user_feedback} if user_feedback is not None else {}))
         decision = decision.model_copy(deep=True)
-        self._apply_season_guard(decision, snapshot, user_feedback, key, force)
+        decision, _ = self._guard(decision, snapshot, key, force, user_feedback)
+        written = False
+        try:
+            written = await self._write(decision, snapshot, key, dry_run)
+        except Exception as exc:
+            self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written, error=error_text(exc))
+            raise
+        self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written)
+        self.last_decisions[key] = decision
+        return decision
+
+    def _guard(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot, key: str, force: bool,
+               user_feedback=None) -> Tuple[AIControlDecision, bool]:
+        """Every safety check. Returns the checked decision and whether the season guard itself switched
+        the unit to heating."""
+        forced_heat = self._apply_season_guard(decision, snapshot, user_feedback, key, force)
         if decision.commands.plasmacluster == "keep":
             decision.commands.plasmacluster = None
         # B3 supports integer Celsius; round toward the present setting.
@@ -164,6 +512,8 @@ class AutoAirconController:
         if snapshot.aircon.stale:
             self._drop(decision, aircon_fields, "エアコンの最新状態を取得できないため操作しません")
         purifier = snapshot.air_purifier
+        if purifier is None:
+            self._drop(decision, PURIFIER_FIELDS, "空気清浄機がないため変更しません")
         room = user_feedback.get("room") if isinstance(user_feedback, dict) else getattr(user_feedback, "room", None)
         if room and purifier:
             devices = self.aggregator.layout.devices
@@ -194,17 +544,12 @@ class AutoAirconController:
             bounds = self.safety_guard.heat_temp_range if mode == "heat" else self.safety_guard.cool_temp_range
             decision.commands.target_temperature = max(math.ceil(bounds[0]), min(math.floor(bounds[1]),
                 round(decision.commands.target_temperature)))
-        written = False
-        try:
-            written = await self._write(decision, snapshot, key, dry_run)
-        except Exception as exc:
-            self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written, error=str(exc))
-            raise
-        self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written)
-        self.last_decisions[key] = decision
-        return decision
+        return decision, forced_heat and decision.commands.mode == "heat"
 
-    async def _write(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot, key: str, dry_run: bool) -> bool:
+    async def _write(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot, key: str, dry_run: bool,
+                     still_ok=None, skipped: Optional[list] = None) -> bool:
+        """still_ok (automatic cycles only) is asked before each device write, so a stop made while the
+        aircon write is in flight keeps the purifier write from starting."""
         written = False
         if decision.should_change and not dry_run:
             command = decision.commands
@@ -217,6 +562,10 @@ class AutoAirconController:
             if command.plasmacluster and command.plasmacluster != "keep":
                 ac_values["plasmacluster"] = command.plasmacluster
             if any(v is not None for v in ac_values.values()):
+                if still_ok is not None and not still_ok():
+                    if skipped is not None:
+                        skipped.append("aircon")
+                    return written
                 ok = await asyncio.to_thread(self.echonet_client.set_aircon_state,
                     snapshot.aircon.ip_address or settings.sharp_aircon_ip, **ac_values)
                 if not ok:
@@ -228,6 +577,10 @@ class AutoAirconController:
                 self._last_control_snapshots[key] = snapshot
                 written = True
             if purifier_change:
+                if still_ok is not None and not still_ok():
+                    if skipped is not None:
+                        skipped.append("aircon" if not written else "purifier")
+                    return written
                 extras = {k: v for k, v in dict(humidification=command.purifier_humidification, mode=command.purifier_mode).items() if v is not None}
                 ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,
                     snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip, volume=airflow, **extras)
@@ -246,7 +599,8 @@ class AutoAirconController:
             if getattr(command, field) == "keep":
                 setattr(command, field, None)
         if not is_cold_season(snapshot):
-            return
+            return False
+        forced = False
         if aircon.is_on and command.mode == aircon.operation_mode:
             command.mode = None  # repeating the present mode is not a switch
         cooling_now = aircon.operation_mode in ("cool", "dry")
@@ -290,6 +644,7 @@ class AutoAirconController:
             decision.reasoning += f"。{message}"
             decision.user_message_ja = message
             decision.should_change = True
+            forced = True
         elif start_rejected:
             decision.user_message_ja = "寒い季節のため冷房・除湿では起動しません"
         elif rejected and command.power != "off":
@@ -297,20 +652,24 @@ class AutoAirconController:
         # Never turn a "no change" answer into a write; only drop what is left empty.
         decision.should_change = decision.should_change and any(
             v is not None for v in command.model_dump().values())
+        return forced
 
     def _log_decision(self, snapshot: ClimateSpatialSnapshot, decision: AIControlDecision, key: str,
-                      force: bool, dry_run: bool, user_feedback, written: bool, error: Optional[str] = None):
+                      force: bool, dry_run: bool, user_feedback, written: bool, error: Optional[str] = None,
+                      extra: Optional[dict] = None):
         """Append one JSON line per decision so mode choices can be reviewed later."""
         path = settings.decision_log_path
         if not path:
             return
         try:  # a logging failure must never stop control (nor hide the original error)
-            self._append_decision(Path(path), snapshot, decision, key, force, dry_run, user_feedback, written, error)
+            self._append_decision(Path(path), snapshot, decision, key, force, dry_run, user_feedback, written, error,
+                                  extra)
         except Exception as exc:
             logger.warning("判断ログを書けませんでした: %s", exc)
 
     @staticmethod
-    def _append_decision(file: Path, snapshot, decision, key, force, dry_run, user_feedback, written, error):
+    def _append_decision(file: Path, snapshot, decision, key, force, dry_run, user_feedback, written, error,
+                         extra=None):
         def num(value):
             return round(value, 1) if isinstance(value, (int, float)) and math.isfinite(value) else None
 
@@ -334,6 +693,8 @@ class AutoAirconController:
         }
         if error:
             record["error"] = error[:300]
+        if extra:
+            record.update(extra)
         line = json.dumps(record, ensure_ascii=False, default=str, allow_nan=False)
         file.parent.mkdir(parents=True, exist_ok=True)
         if file.exists() and file.stat().st_size > settings.decision_log_max_bytes:
@@ -348,7 +709,7 @@ class AutoAirconController:
         while not stop_event.is_set():
             try:
                 if self.auto_control_enabled:
-                    await self.run_all()
+                    await self.run_all(automatic=True)
                 else:
                     logger.info("リアルタイムAI制御は停止中です")
             except Exception:

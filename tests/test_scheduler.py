@@ -93,7 +93,7 @@ async def test_loop_pause_and_resume(monkeypatch, caplog):
             ctl.run_all.assert_not_awaited()
             assert ctl.set_auto_control(True) is True
         elif len(waits) == 2:
-            ctl.run_all.assert_awaited_once_with()
+            ctl.run_all.assert_awaited_once_with(automatic=True)
             ctl.set_auto_control(False)
         else:
             stop.set()
@@ -102,7 +102,7 @@ async def test_loop_pause_and_resume(monkeypatch, caplog):
     with caplog.at_level("INFO", logger=scheduler.__name__):
         await ctl.start_loop(1, stop)
     assert len(waits) == 3
-    ctl.run_all.assert_awaited_once_with()
+    ctl.run_all.assert_awaited_once_with(automatic=True)
     assert sum("リアルタイムAI制御は停止中です" in r.message for r in caplog.records) == 2
 
 

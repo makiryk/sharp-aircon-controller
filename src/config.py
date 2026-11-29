@@ -39,6 +39,19 @@ class Settings(BaseModel):
     decision_log_path: str = os.getenv("DECISION_LOG_PATH", "")
     decision_log_max_bytes: int = int(os.getenv("DECISION_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
 
+    # 提案とレビュー（docs/ai_decision_spec.md 5章）。true のとき、自動運転の周は一次判断を提案にとどめ、
+    # 上位モデルのレビューで決まったときだけ操作する。レビューは一次判断と別のプロジェクト（有料枠）のキーを使う。
+    review_enabled: bool = os.getenv("REVIEW_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    gemini_review_api_key: str = os.getenv("GEMINI_REVIEW_API_KEY", "")
+    # 空の行（GEMINI_REVIEW_MODEL=）でも既定のモデルにする
+    gemini_review_model: str = os.getenv("GEMINI_REVIEW_MODEL") or "gemini-4-hydrogen"
+    gemini_review_fallback_model: str = os.getenv("GEMINI_REVIEW_FALLBACK_MODEL") or "gemini-3.8-flash"
+    review_max_per_day: int = int(os.getenv("REVIEW_MAX_PER_DAY", "48"))
+    review_timeout_seconds: float = float(os.getenv("REVIEW_TIMEOUT_SECONDS", "30"))
+    review_history_records: int = int(os.getenv("REVIEW_HISTORY_RECORDS", "12"))
+    # 1日の回数を残すファイル。空なら判断ログと同じフォルダの review_state.json（判断ログも空ならメモリだけ）
+    review_state_path: str = os.getenv("REVIEW_STATE_PATH", "")
+
     # 間取りファイル。無ければ layout_example_path を使う（テストは LAYOUT_FILE_PATH で実データから切り離す）
     layout_file_path: Path = Path(os.getenv("LAYOUT_FILE_PATH") or PROJECT_ROOT / "data" / "layout.json")
     layout_example_path: Path = PROJECT_ROOT / "data" / "layout.example.json"

@@ -20,6 +20,7 @@ from src.adapters.echonet.client import EchonetClient
 from src.adapters.switchbot.client import SwitchBotClient
 from src.core.aggregator import ClimateAggregator
 from src.core.ai_engine import GeminiDecisionEngine
+from src.core.review_engine import GeminiReviewEngine, log_review_setup
 from src.core.safety_guard import SafetyGuard
 from src.core.scheduler import AutoAirconController
 
@@ -35,7 +36,9 @@ def build_controller(mock_mode=False, layout_path=None):
             raise ValueError("SwitchBot認証情報が必要です。デモ実行には--mockを指定してください")
     echonet = EchonetClient(mock_mode=mock_mode)
     aggregator = ClimateAggregator(layout, echonet, SwitchBotClient(mock_mode=mock_mode))
-    return AutoAirconController(aggregator, GeminiDecisionEngine(mock_mode=mock_mode), SafetyGuard(), echonet)
+    log_review_setup(mock_mode)
+    return AutoAirconController(aggregator, GeminiDecisionEngine(mock_mode=mock_mode), SafetyGuard(), echonet,
+                                review_engine=GeminiReviewEngine(mock_mode=mock_mode))
 
 
 async def run(args):

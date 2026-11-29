@@ -403,3 +403,29 @@ def test_alexa_humidifier_only_writes_selected_room(web, available):
         assert "操作できません" in text
         ctl.echonet_client.set_air_purifier_state.assert_not_called()
     ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+def test_decisions_api_reads_the_log_newest_first(web, tmp_path, monkeypatch):
+    import json
+    client, controller = web
+    log = tmp_path / "decisions.jsonl"
+    monkeypatch.setattr(settings, "decision_log_path", str(log))
+    device = next(d.id for d in controller.aggregator.layout.devices if d.type == "sharp_aircon")
+    log.with_name("decisions.jsonl.1").write_text(json.dumps({"ts": "old", "device": device}) + "\n", encoding="utf-8")
+    log.write_text("".join(json.dumps({"ts": str(i), "device": device}) + "\n" for i in range(3)) + "{broken\n",
+                   encoding="utf-8")
+    data = client.get("/api/decisions", params={"limit": 3}).json()
+    assert [r["ts"] for r in data["records"]] == ["2", "1", "0"]
+    assert [r["ts"] for r in client.get("/api/decisions", params={"device": device}).json()["records"]][-1] == "old"
+    assert set(data["review"]) >= {"enabled", "configured", "remaining_today"}
+    assert "key" not in json.dumps(data["review"]).lower()
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": "9", "device": device, "error": "[Errno 113] 192.168.10.5 unreachable"}) + "\n")
+        f.write(json.dumps({"ts": "10", "device": device, "error": "Failed for token secret"}) + "\n")
+        f.write(json.dumps({"ts": "11", "device": device, "error": "gaierror"}) + "\n")
+        f.write(json.dumps({"ts": "12", "device": device, "error": "Aircon command rejected"}) + "\n")
+    errors = [r.get("error") for r in client.get("/api/decisions", params={"limit": 4}).json()["records"]]
+    # only our fixed messages and bare type names are passed on; any other old exception text is not
+    assert errors == ["Aircon command rejected", "gaierror", "error", "error"]
+    assert client.get("/api/decisions", params={"device": "../../etc"}).status_code == 422
+    assert client.get("/api/decisions", params={"limit": 501}).status_code == 422

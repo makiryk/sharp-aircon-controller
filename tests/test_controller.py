@@ -74,7 +74,7 @@ async def test_loop_stops_and_recovers():
     ctl = controller()
     stop = asyncio.Event()
     calls = 0
-    async def once():
+    async def once(**kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
