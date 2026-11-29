@@ -513,25 +513,27 @@ async function pollLoop(){await poll();setTimeout(pollLoop,3000);}
 const REVIEW_LABELS={ok:'レビュー済み',skipped:'レビューなし',failed:'レビュー失敗',limit:'上限で停止',no_key:'キー未設定',stale_state:'手動操作を優先'};
 const VERDICT_LABELS={approve:'承認',modify:'修正',reject:'見送り'};
 function deviceName(id){return (layout?.devices||[]).find(d=>d.id===id)?.name||id||'エアコン';}
-function commandText(c){if(!c)return '';const parts=[];if(c.power)parts.push(c.power==='on'?'電源ON':'電源OFF');if(c.mode)parts.push({cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動'}[c.mode]||c.mode);if(c.target_temperature!=null)parts.push(`${c.target_temperature}℃`);if(c.air_volume)parts.push(`風量${c.air_volume}`);if(c.air_direction)parts.push(`風向${c.air_direction}`);return parts.join('・');}
+function commandText(c){if(!c)return '';const v=k=>c[k]!=null&&c[k]!=='keep'?c[k]:null,parts=[];if(v('power')==='on')parts.push('電源ON');if(v('power')==='off')parts.push('電源OFF');if(v('mode'))parts.push({cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動'}[c.mode]||c.mode);if(v('target_temperature')!=null)parts.push(`${c.target_temperature}℃`);if(v('air_volume'))parts.push(`風量${c.air_volume}`);if(v('air_direction'))parts.push(`風向${c.air_direction}`);if(v('plasmacluster'))parts.push(`プラズマクラスター${c.plasmacluster==='on'?'ON':'OFF'}`);if(v('air_purifier_airflow'))parts.push(`清浄機の風量${c.air_purifier_airflow}`);if(v('purifier_humidification'))parts.push(`加湿${c.purifier_humidification==='on'?'ON':'OFF'}`);if(v('purifier_mode'))parts.push(`清浄機${c.purifier_mode}`);return parts.join('・');}
 function decisionItem(r){
   const li=document.createElement('li'),head=document.createElement('div'),flow=document.createElement('div'),msg=document.createElement('p');
   const time=r.ts?new Date(r.ts).toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
   head.className='decision-head';head.textContent=`${time} ${deviceName(r.device)}`;
   const steps=[];
-  if(r.proposal){const p=r.proposal;steps.push(`提案: ${commandText(p.commands)||'変更なし'}${p.uncertain||p.triggers?.length?'（迷い）':''}`);}
+  if(r.proposal){const p=r.proposal;steps.push(`提案: ${p.should_change&&commandText(p.commands)||'変更なし'}${p.uncertain||p.triggers?.length?'（迷い）':''}`);}
   if(r.review){const v=r.review;steps.push(`${REVIEW_LABELS[v.status]||v.status}${v.verdict?`: ${VERDICT_LABELS[v.verdict]||v.verdict}`:''}`);}
   steps.push(r.written?`操作: ${commandText(r.commands)||'実行'}`:'操作なし');
   flow.className='decision-flow';flow.textContent=steps.join(' → ');
-  msg.className='muted';msg.textContent=r.message_ja||r.error&&'機器の操作に失敗しました'||'';
+  msg.className='muted';msg.textContent=r.message_ja||(r.error?'機器の操作に失敗しました':r.reasoning||'');
   li.classList.toggle('written',!!r.written);li.append(head,flow,msg);return li;
 }
-function idleStreaks(records){const streak={},done=new Set();for(const r of records){if(done.has(r.device))continue;if(r.written){done.add(r.device);continue;}streak[r.device]=(streak[r.device]||0)+1;}return streak;}
+// A calm room that needs nothing is not "idle": count only cycles that wanted a change (or hesitated) and did not write.
+function wanted(r){return !!r.proposal&&(r.proposal.should_change||r.proposal.uncertain||(r.proposal.triggers||[]).length>0);}
+function idleStreaks(records){const streak={},done=new Set();for(const r of records){if(done.has(r.device)||r.dry_run)continue;if(r.written||!wanted(r)){done.add(r.device);continue;}streak[r.device]=(streak[r.device]||0)+1;}return streak;}
 async function pollDecisions(){
   try{const data=await api('/api/decisions?limit=30');const v=data.review||{};
     $('review-state').textContent=!v.enabled?'自動運転は一次判断をそのまま適用しています':!v.configured?'レビュー用のキーが未設定のため、自動運転では操作しません':`レビュー: ${v.model} ・ 今日の残り ${v.remaining_today}/${v.max_per_day} 回`;
     const long=Object.entries(idleStreaks(data.records)).filter(([,n])=>n>=3);
-    $('decision-alert').hidden=!(v.enabled&&long.length);$('decision-alert').textContent=long.map(([d,n])=>`${deviceName(d)}は${n}周続けて操作していません`).join('、')+(long.length?'。今すぐ変えたいときは「AIに診断・調整してもらう」を使ってください':'');
+    $('decision-alert').hidden=!(v.enabled&&long.length);$('decision-alert').textContent=long.map(([d,n])=>`${deviceName(d)}は${n}周続けて操作していません`).join('、')+(long.length?'。今すぐ変えたいときは「今すぐAI診断実行（Tune）」を使ってください':'');
     $('decision-list').replaceChildren(...data.records.slice(0,8).map(decisionItem));
     if(!data.records.length)$('decision-list').replaceChildren(Object.assign(document.createElement('li'),{className:'muted',textContent:'まだ記録がありません'}));
   }catch(e){$('review-state').textContent='判断の記録を読めませんでした';}

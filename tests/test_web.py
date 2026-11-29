@@ -419,5 +419,10 @@ def test_decisions_api_reads_the_log_newest_first(web, tmp_path, monkeypatch):
     assert [r["ts"] for r in client.get("/api/decisions", params={"device": device}).json()["records"]][-1] == "old"
     assert set(data["review"]) >= {"enabled", "configured", "remaining_today"}
     assert "key" not in json.dumps(data["review"]).lower()
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": "9", "device": device, "error": "[Errno 113] 192.168.10.5 unreachable"}) + "\n")
+        f.write(json.dumps({"ts": "10", "device": device, "error": "Aircon command rejected"}) + "\n")
+    errors = [r.get("error") for r in client.get("/api/decisions", params={"limit": 2}).json()["records"]]
+    assert errors == ["Aircon command rejected", "error"]  # an old raw exception text is not passed on
     assert client.get("/api/decisions", params={"device": "../../etc"}).status_code == 422
     assert client.get("/api/decisions", params={"limit": 501}).status_code == 422

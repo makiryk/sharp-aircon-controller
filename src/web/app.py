@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import logging
 import math
+import re
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,7 @@ from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
 
 STATIC = Path(__file__).parent / "static"
+SAFE_ERROR = re.compile(r"[A-Za-z][A-Za-z ]{0,79}")
 logger = logging.getLogger(__name__)
 
 
@@ -117,6 +119,9 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
         if not 1 <= limit <= MAX_DECISIONS:
             raise ValueError(f"limit は 1〜{MAX_DECISIONS} で指定してください")
         records = await asyncio.to_thread(read_decisions, settings.decision_log_path, limit, device)
+        for record in records:  # older lines may hold a raw exception text (addresses); keep only a plain label
+            if isinstance(record.get("error"), str) and not SAFE_ERROR.fullmatch(record["error"]):
+                record["error"] = "error"
         return {"records": records, "review": controller.review_status()}
 
     @app.post("/api/aircon/control")

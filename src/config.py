@@ -43,8 +43,9 @@ class Settings(BaseModel):
     # 上位モデルのレビューで決まったときだけ操作する。レビューは一次判断と別のプロジェクト（有料枠）のキーを使う。
     review_enabled: bool = os.getenv("REVIEW_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
     gemini_review_api_key: str = os.getenv("GEMINI_REVIEW_API_KEY", "")
-    gemini_review_model: str = os.getenv("GEMINI_REVIEW_MODEL", "gemini-4-hydrogen")
-    gemini_review_fallback_model: str = os.getenv("GEMINI_REVIEW_FALLBACK_MODEL", "gemini-3.8-flash")
+    # 空の行（GEMINI_REVIEW_MODEL=）でも既定のモデルにする
+    gemini_review_model: str = os.getenv("GEMINI_REVIEW_MODEL") or "gemini-4-hydrogen"
+    gemini_review_fallback_model: str = os.getenv("GEMINI_REVIEW_FALLBACK_MODEL") or "gemini-3.8-flash"
     review_max_per_day: int = int(os.getenv("REVIEW_MAX_PER_DAY", "48"))
     review_timeout_seconds: float = float(os.getenv("REVIEW_TIMEOUT_SECONDS", "30"))
     review_history_records: int = int(os.getenv("REVIEW_HISTORY_RECORDS", "12"))

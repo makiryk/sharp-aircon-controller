@@ -59,6 +59,7 @@ class ReviewBudget:
     count: int = 0
     failures: int = 0
     _loaded: bool = field(default=False, repr=False)
+    _unsaved: bool = field(default=False, repr=False)
 
     @staticmethod
     def today() -> str:
@@ -94,8 +95,11 @@ class ReviewBudget:
             tmp.write_text(json.dumps({"day": self.day, "count": self.count, "failures": self.failures}),
                            encoding="utf-8")
             tmp.replace(self.path)
+            self._unsaved = False
         except OSError as exc:
-            logger.warning("レビューの回数ファイルを書けませんでした: %s", type(exc).__name__)
+            # Fail closed: a count that cannot be kept would reset on the next restart.
+            self._unsaved = True
+            logger.warning("レビューの回数ファイルを書けないため、レビューを止めます: %s", type(exc).__name__)
 
     def stopped(self) -> bool:
         self._roll()
@@ -103,14 +107,14 @@ class ReviewBudget:
 
     def remaining(self) -> int:
         self._roll()
-        return 0 if self.stopped() else max(0, self.max_per_day - self.count)
+        return 0 if self.stopped() or self._unsaved else max(0, self.max_per_day - self.count)
 
     def take(self) -> bool:
         if self.remaining() <= 0:
             return False
         self.count += 1
         self._save()
-        return True
+        return not self._unsaved
 
     def succeeded(self):
         self._roll()
@@ -122,6 +126,17 @@ class ReviewBudget:
         self._roll()
         self.failures += 1
         self._save()
+
+
+def log_review_setup(mock_mode: bool = False):
+    """One line at start-up saying how automatic cycles are decided (spec 5.1). Never prints the key."""
+    if not settings.review_enabled:
+        logger.info("自動運転は一次判断をそのまま適用します（REVIEW_ENABLED=false）")
+    elif mock_mode or settings.gemini_review_api_key:
+        logger.info("自動運転は提案とレビューの二段で判断します（レビューのモデル: %s、1日の上限: %s 回）",
+                    settings.gemini_review_model, settings.review_max_per_day)
+    else:
+        logger.warning("REVIEW_ENABLED ですが GEMINI_REVIEW_API_KEY が空のため、自動運転では操作しません")
 
 
 def default_state_path() -> Optional[Path]:
@@ -169,7 +184,10 @@ class GeminiReviewEngine:
         error = None
         for index, model in enumerate(models):
             if not self.budget.take():
-                return ReviewOutcome(status="limit", error=error, model=model if index else None)
+                if index:  # the first model failed and no call is left for the fallback
+                    self.budget.failed()
+                return ReviewOutcome(status="limit", error=error, model=models[index - 1] if index else None,
+                                     elapsed_ms=int((time.monotonic() - started) * 1000))
             try:
                 parsed = await self._request(model, context)
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:

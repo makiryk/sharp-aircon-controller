@@ -9,10 +9,21 @@ MAX_LIMIT = 500
 
 
 def _lines(file: Path) -> List[str]:
+    """Decode line by line: a line cut in the middle of a character (a crash while writing) is skipped."""
     try:
-        return file.read_text(encoding="utf-8").splitlines()
+        data = file.read_bytes()
     except FileNotFoundError:
         return []
+    except OSError as exc:
+        logger.warning("判断ログを読めませんでした: %s", type(exc).__name__)
+        return []
+    lines = []
+    for raw in data.splitlines():
+        try:
+            lines.append(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            continue
+    return lines
 
 
 def read_decisions(path: str, limit: int = 50, device: Optional[str] = None) -> List[dict]:

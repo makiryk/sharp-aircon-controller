@@ -26,7 +26,7 @@ def build_interface_controller(mock_mode=False):
     from src.adapters.switchbot.client import SwitchBotClient
     from src.core.aggregator import ClimateAggregator
     from src.core.ai_engine import GeminiDecisionEngine
-    from src.core.review_engine import GeminiReviewEngine
+    from src.core.review_engine import GeminiReviewEngine, log_review_setup
     from src.core.safety_guard import SafetyGuard
     from src.core.scheduler import AutoAirconController
 
@@ -35,12 +35,7 @@ def build_interface_controller(mock_mode=False):
         if not (settings.switchbot_token and settings.switchbot_secret):
             raise ValueError("SwitchBot認証情報が必要です。デモには --mock を指定してください")
     client = EchonetClient(mock_mode=mock_mode)
-    if settings.review_enabled:
-        if mock_mode or settings.gemini_review_api_key:
-            logger.info("自動運転は提案とレビューの二段で判断します（レビューのモデル: %s、1日の上限: %s 回）",
-                        settings.gemini_review_model, settings.review_max_per_day)
-        else:
-            logger.warning("REVIEW_ENABLED ですが GEMINI_REVIEW_API_KEY が空のため、自動運転では操作しません")
+    log_review_setup(mock_mode)
     return AutoAirconController(
         ClimateAggregator(layout, client, SwitchBotClient(mock_mode=mock_mode)),
         GeminiDecisionEngine(mock_mode=mock_mode), SafetyGuard(), client,
