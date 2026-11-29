@@ -224,6 +224,8 @@ class AutoAirconController:
                     logger.warning("エアコン %s の提案に失敗: %s", aircon_key(snapshot.aircon), exc)
                     errors.append(exc)
         for unit in pending:
+            if unit.skip is None and not self._still_automatic(unit):
+                unit.skip = "auto_off"  # stopped meanwhile: the result would be discarded, so do not pay for it
             if unit.skip is None:
                 try:
                     unit.review = await self.review_engine.review(unit.context)
@@ -437,13 +439,23 @@ class AutoAirconController:
         if review is not None:
             extra["review"].update(model=review.model, verdict=review.verdict, elapsed_ms=review.elapsed_ms,
                                    reasoning=(review.reasoning or "")[:600], error=review.error)
-        written = False
+        written, skipped = False, []
         try:
-            written = await self._write(decision, snapshot, key, False, still_ok=lambda: self._still_automatic(unit))
+            written = await self._write(decision, snapshot, key, False, still_ok=lambda: self._still_automatic(unit),
+                                        skipped=skipped)
         except Exception as exc:
             self._log_decision(snapshot, decision, key, False, False, None, written, error=error_text(exc),
                                extra=extra)
             raise
+        if skipped:  # stopped while writing: log what was really sent, not what was meant
+            if "aircon" in skipped:
+                decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
+                                             reasoning=MESSAGES["auto_off"], user_message_ja=MESSAGES["auto_off"],
+                                             source=decision.source)
+            else:
+                self._drop(decision, PURIFIER_FIELDS, "自動運転が止められたため空気清浄機は変更しません")
+                decision.user_message_ja += "（自動運転が止められたため、空気清浄機は変更していません）"
+            extra["message_ja"] = decision.user_message_ja
         self._log_decision(snapshot, decision, key, False, False, None, written, extra=extra)
         self.last_decisions[key] = decision
         return decision
@@ -535,7 +547,7 @@ class AutoAirconController:
         return decision, forced_heat and decision.commands.mode == "heat"
 
     async def _write(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot, key: str, dry_run: bool,
-                     still_ok=None) -> bool:
+                     still_ok=None, skipped: Optional[list] = None) -> bool:
         """still_ok (automatic cycles only) is asked before each device write, so a stop made while the
         aircon write is in flight keeps the purifier write from starting."""
         written = False
@@ -551,6 +563,8 @@ class AutoAirconController:
                 ac_values["plasmacluster"] = command.plasmacluster
             if any(v is not None for v in ac_values.values()):
                 if still_ok is not None and not still_ok():
+                    if skipped is not None:
+                        skipped.append("aircon")
                     return written
                 ok = await asyncio.to_thread(self.echonet_client.set_aircon_state,
                     snapshot.aircon.ip_address or settings.sharp_aircon_ip, **ac_values)
@@ -564,6 +578,8 @@ class AutoAirconController:
                 written = True
             if purifier_change:
                 if still_ok is not None and not still_ok():
+                    if skipped is not None:
+                        skipped.append("aircon" if not written else "purifier")
                     return written
                 extras = {k: v for k, v in dict(humidification=command.purifier_humidification, mode=command.purifier_mode).items() if v is not None}
                 ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,

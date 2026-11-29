@@ -440,10 +440,23 @@ def test_broken_utf8_lines_are_skipped(tmp_path):
     assert [r["ts"] for r in read_decisions(str(log))] == ["1"]
 
 
-def test_budget_fails_closed_when_the_state_cannot_be_saved(tmp_path):
-    blocker = tmp_path / "not_a_dir"
-    blocker.write_text("x", encoding="utf-8")
-    budget = ReviewBudget(10, blocker / "review_state.json")
+def failing_saves(monkeypatch):
+    """Make the atomic rename fail the same way on Windows and on Linux (the VM)."""
+    from pathlib import Path
+    real = Path.replace
+    state = {"fail": True}
+
+    def replace(self, target):
+        if state["fail"]:
+            raise PermissionError("read-only")
+        return real(self, target)
+    monkeypatch.setattr(Path, "replace", replace)
+    return state
+
+
+def test_budget_fails_closed_when_the_state_cannot_be_saved(monkeypatch, tmp_path):
+    failing_saves(monkeypatch)
+    budget = ReviewBudget(10, tmp_path / "review_state.json")
     assert not budget.take()
     assert budget.remaining() == 0
 
@@ -496,7 +509,7 @@ async def test_a_stop_and_restart_during_the_first_stage_discards_the_proposal()
     ctl.echonet_client.set_aircon_state.assert_not_called()
 
 
-async def test_a_stop_during_the_aircon_write_keeps_the_purifier_unwritten():
+async def test_a_stop_during_the_aircon_write_keeps_the_purifier_unwritten(review_on):
     s = warm()
     ctl = setup(s, decision(target_temperature=27, air_purifier_airflow="high"))
 
@@ -507,6 +520,21 @@ async def test_a_stop_during_the_aircon_write_keeps_the_purifier_unwritten():
     await ctl.run_once(automatic=True)
     ctl.echonet_client.set_aircon_state.assert_called_once()
     ctl.echonet_client.set_air_purifier_state.assert_not_called()
+    record = records(review_on)[-1]
+    assert record["written"] and "air_purifier_airflow" not in record["commands"]
+    assert "空気清浄機は変更していません" in record["message_ja"]
+
+
+async def test_no_review_is_paid_for_after_a_stop(review_on):
+    ctl = setup(warm(), None)
+
+    async def propose_then_stop(snapshot):
+        ctl.set_auto_control(False)
+        return decision(target_temperature=27)
+    ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=propose_then_stop)
+    await ctl.run_once(automatic=True)
+    ctl.review_engine.review.assert_not_awaited()
+    assert records(review_on)[-1]["review"]["skip_reason"] == "auto_off"
 
 
 def test_only_our_fixed_error_messages_are_kept():
@@ -516,11 +544,10 @@ def test_only_our_fixed_error_messages_are_kept():
     assert error_text(OSError("192.168.10.5 unreachable")) == "OSError"
 
 
-def test_budget_resumes_once_the_state_file_can_be_written_again(tmp_path):
-    folder = tmp_path / "data"
-    folder.write_text("not a folder yet", encoding="utf-8")
-    budget = ReviewBudget(10, folder / "review_state.json")
+def test_budget_resumes_once_the_state_file_can_be_written_again(monkeypatch, tmp_path):
+    saves = failing_saves(monkeypatch)
+    budget = ReviewBudget(10, tmp_path / "review_state.json")
     assert not budget.take()
-    folder.unlink()
+    saves["fail"] = False
     assert budget.remaining() == 9  # the call counted while unsaved is kept
-    assert json.loads((folder / "review_state.json").read_text(encoding="utf-8"))["count"] == 1
+    assert json.loads((tmp_path / "review_state.json").read_text(encoding="utf-8"))["count"] == 1

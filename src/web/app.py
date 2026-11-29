@@ -18,14 +18,13 @@ from src.adapters.weather.client import fetch_weather, lookup_postal_code, norma
 from src.config import settings
 from src.core.decision_log import MAX_LIMIT as MAX_DECISIONS, read_decisions
 from src.core.interface_service import InterfaceService, build_interface_controller, layout_path
-from src.core.scheduler import AutoAirconController
+from src.core.scheduler import KNOWN_ERRORS, AutoAirconController
 from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
 
 STATIC = Path(__file__).parent / "static"
-# Older lines kept str(exc); pass on only our fixed messages or a bare exception type name.
-SAFE_ERROR = re.compile(r"Aircon command rejected|Air purifier command rejected|Air purifier state unavailable"
-                        r"|[A-Z][A-Za-z]{0,40}(Error|Exception|Timeout)")
+# Older lines kept str(exc); pass on only our fixed messages (KNOWN_ERRORS) or a bare exception type name.
+SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,60}(Error|error|Exception|Timeout)|Exception")
 logger = logging.getLogger(__name__)
 
 
@@ -122,7 +121,8 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
             raise ValueError(f"limit は 1〜{MAX_DECISIONS} で指定してください")
         records = await asyncio.to_thread(read_decisions, settings.decision_log_path, limit, device)
         for record in records:  # older lines may hold a raw exception text (addresses); keep only a plain label
-            if isinstance(record.get("error"), str) and not SAFE_ERROR.fullmatch(record["error"]):
+            error = record.get("error")
+            if isinstance(error, str) and error not in KNOWN_ERRORS and not SAFE_TYPE_NAME.fullmatch(error):
                 record["error"] = "error"
         return {"records": records, "review": controller.review_status()}
 

@@ -422,10 +422,10 @@ def test_decisions_api_reads_the_log_newest_first(web, tmp_path, monkeypatch):
     with log.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": "9", "device": device, "error": "[Errno 113] 192.168.10.5 unreachable"}) + "\n")
         f.write(json.dumps({"ts": "10", "device": device, "error": "Failed for token secret"}) + "\n")
-        f.write(json.dumps({"ts": "11", "device": device, "error": "ReadTimeout"}) + "\n")
+        f.write(json.dumps({"ts": "11", "device": device, "error": "gaierror"}) + "\n")
         f.write(json.dumps({"ts": "12", "device": device, "error": "Aircon command rejected"}) + "\n")
     errors = [r.get("error") for r in client.get("/api/decisions", params={"limit": 4}).json()["records"]]
     # only our fixed messages and bare type names are passed on; any other old exception text is not
-    assert errors == ["Aircon command rejected", "ReadTimeout", "error", "error"]
+    assert errors == ["Aircon command rejected", "gaierror", "error", "error"]
     assert client.get("/api/decisions", params={"device": "../../etc"}).status_code == 422
     assert client.get("/api/decisions", params={"limit": 501}).status_code == 422
