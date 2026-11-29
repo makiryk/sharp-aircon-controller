@@ -43,7 +43,7 @@ Tailscale のサブネットルーター（自宅の常時稼働機で `--advert
 
 ### 2.3 アプリの配備
 1. リポジトリは private なので、VM に GitHub の認証情報を置かず、手元から送る: `git archive HEAD` の tar を scp して展開する。
-2. `.env`（`.env.example` を参照）: `GEMINI_API_KEY`、`GEMINI_MODEL`、`SWITCHBOT_TOKEN`、`SWITCHBOT_SECRET`。権限は 600。
+2. `.env`（`.env.example` を参照）: `GEMINI_API_KEY`、`GEMINI_MODEL`、`GEMINI_REVIEW_API_KEY`（自動運転のレビュー用。請求先のある別のプロジェクトのキー）、`SWITCHBOT_TOKEN`、`SWITCHBOT_SECRET`。権限は 600。compose は `REVIEW_ENABLED=true` で起動するので、レビュー用のキーが空だと自動運転では操作しない（起動時に警告が出る）。
 3. `data/layout.json`: 機器ごとに `ip_address`（エアコン・空清）か `device_id`（SwitchBot）と、部屋を表す `zone` を書く。各エアコンは同じ `zone` のセンサーで判断する。
 4. `sudo docker compose up -d --build`。Web UI と自動運転（`AUTO_TUNE_INTERVAL_MINUTES`、既定 30 分。就寝時間帯は `SLEEP_AUTO_TUNE_INTERVAL_MINUTES`、既定 60 分）が 1 プロセスで起動する。
 
@@ -74,8 +74,9 @@ Tailscale のサブネットルーター（自宅の常時稼働機で `--advert
 - **自動運転中（設定温度が未定義）のエアコンの温度は変えない。** 冷房・暖房へ明示的に切り替えるときだけ、安全範囲内の温度を設定する。風向に未対応の機種には風向を送らない。
 - 画面の状態は 60 秒ごとに更新する（SwitchBot API の 1 日 10,000 回の上限を守るため）。
 
-### 3.2 外部 API の無料枠
+### 3.2 外部 API の枠と料金
 - Gemini: `gemini-3.5-flash-lite` は 1 日 500 回（エアコン 2 台×30 分で約 96 回。就寝時間帯は 60 分間隔なのでさらに少ない）。上限に達すると、その日は内蔵のルールで判断する。請求先のないプロジェクトのキーなので課金はされない。
+- Gemini（レビュー）: 自動運転で一次判断が「変えたほうがいい／迷う」ときだけ、請求先のある別のプロジェクトのキーで `gemini-4-hydrogen` を呼ぶ（有料。Google AI Ultra に付く Cloud クレジットから引かれる）。1 日の上限は `REVIEW_MAX_PER_DAY`（既定 48 回、2 台の合計、失敗も数える）で、上限・失敗のときは操作しない。請求先アカウントに予算アラートを付けておく。
 - SwitchBot: 1 日 10,000 回。自動運転（ハブ 2 台×30 分で約 96 回）と画面（60 秒ごと）で合わせて 3,000 回未満。
 
 ### 3.3 機器について分かっていること（2026-10-31 実測）

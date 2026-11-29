@@ -508,5 +508,34 @@ window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.return
 function feedbackRoomPicker(){const select=$('feedback-room'),value=select.value;select.replaceChildren(new Option('すべての部屋',''));const zones=new Set((layout.devices||[]).map(d=>d.zone).filter(Boolean));for(const zone of zones){const room=(layout.rooms||[]).find(r=>r.zone===zone);select.add(new Option(room?.name||({living:'リビング',bedroom:'寝室'}[zone])||zone,zone));}for(const d of layout.devices.filter(d=>d.type==='sharp_aircon'))select.add(new Option(d.name||d.id,d.id));select.value=value;}
 async function start(){try{layout=await api('/api/layout');loadHousehold();loadLocation();feedbackRoomPicker();$('room-title').textContent=layout.room.name;$('room-width').value=floorOf().width_meters;$('room-depth').value=floorOf().depth_meters;document.querySelector('.section-heading .pill').textContent=`${floorOf().grid_size} m グリッド`;resize();await poll();}catch(e){notice(e.message,true);}finally{setTimeout(pollLoop,3000);}}
 async function pollLoop(){await poll();setTimeout(pollLoop,3000);}
-requestAnimationFrame(render);start();
+
+// ================= 判断の記録（提案 → レビュー → 操作。docs/ai_decision_spec.md 5.6） =================
+const REVIEW_LABELS={ok:'レビュー済み',skipped:'レビューなし',failed:'レビュー失敗',limit:'上限で停止',no_key:'キー未設定',stale_state:'手動操作を優先'};
+const VERDICT_LABELS={approve:'承認',modify:'修正',reject:'見送り'};
+function deviceName(id){return (layout?.devices||[]).find(d=>d.id===id)?.name||id||'エアコン';}
+function commandText(c){if(!c)return '';const parts=[];if(c.power)parts.push(c.power==='on'?'電源ON':'電源OFF');if(c.mode)parts.push({cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動'}[c.mode]||c.mode);if(c.target_temperature!=null)parts.push(`${c.target_temperature}℃`);if(c.air_volume)parts.push(`風量${c.air_volume}`);if(c.air_direction)parts.push(`風向${c.air_direction}`);return parts.join('・');}
+function decisionItem(r){
+  const li=document.createElement('li'),head=document.createElement('div'),flow=document.createElement('div'),msg=document.createElement('p');
+  const time=r.ts?new Date(r.ts).toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+  head.className='decision-head';head.textContent=`${time} ${deviceName(r.device)}`;
+  const steps=[];
+  if(r.proposal){const p=r.proposal;steps.push(`提案: ${commandText(p.commands)||'変更なし'}${p.uncertain||p.triggers?.length?'（迷い）':''}`);}
+  if(r.review){const v=r.review;steps.push(`${REVIEW_LABELS[v.status]||v.status}${v.verdict?`: ${VERDICT_LABELS[v.verdict]||v.verdict}`:''}`);}
+  steps.push(r.written?`操作: ${commandText(r.commands)||'実行'}`:'操作なし');
+  flow.className='decision-flow';flow.textContent=steps.join(' → ');
+  msg.className='muted';msg.textContent=r.message_ja||r.error&&'機器の操作に失敗しました'||'';
+  li.classList.toggle('written',!!r.written);li.append(head,flow,msg);return li;
+}
+function idleStreaks(records){const streak={},done=new Set();for(const r of records){if(done.has(r.device))continue;if(r.written){done.add(r.device);continue;}streak[r.device]=(streak[r.device]||0)+1;}return streak;}
+async function pollDecisions(){
+  try{const data=await api('/api/decisions?limit=30');const v=data.review||{};
+    $('review-state').textContent=!v.enabled?'自動運転は一次判断をそのまま適用しています':!v.configured?'レビュー用のキーが未設定のため、自動運転では操作しません':`レビュー: ${v.model} ・ 今日の残り ${v.remaining_today}/${v.max_per_day} 回`;
+    const long=Object.entries(idleStreaks(data.records)).filter(([,n])=>n>=3);
+    $('decision-alert').hidden=!(v.enabled&&long.length);$('decision-alert').textContent=long.map(([d,n])=>`${deviceName(d)}は${n}周続けて操作していません`).join('、')+(long.length?'。今すぐ変えたいときは「AIに診断・調整してもらう」を使ってください':'');
+    $('decision-list').replaceChildren(...data.records.slice(0,8).map(decisionItem));
+    if(!data.records.length)$('decision-list').replaceChildren(Object.assign(document.createElement('li'),{className:'muted',textContent:'まだ記録がありません'}));
+  }catch(e){$('review-state').textContent='判断の記録を読めませんでした';}
+}
+async function decisionLoop(){await pollDecisions();setTimeout(decisionLoop,30000);}
+requestAnimationFrame(render);start();decisionLoop();
 {let saved='2d';try{saved=localStorage.getItem('floorView')||'2d';}catch{}if(saved!=='2d')setView(saved);}

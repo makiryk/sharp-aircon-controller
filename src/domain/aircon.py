@@ -25,5 +25,7 @@ class AIControlDecision(BaseModel):
     commands: AirconControlCommand
     reasoning: str
     user_message_ja: str
+    # 判断に迷うとき true（自動運転の周でレビューを呼ぶ条件の一つ。docs/ai_decision_spec.md 5.2）
+    uncertain: bool = False
     # 判断元（gemini / rule）。Gemini の応答スキーマには含めず、受け取った後で付ける
     source: Optional[str] = None

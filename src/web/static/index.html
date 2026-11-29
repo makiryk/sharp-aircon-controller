@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>空間コンフォート | SHARP</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/static/style.css?v=20261105b"><script src="/static/app.js?v=20261105b" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>空間コンフォート | SHARP</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/static/style.css?v=20261130a"><script src="/static/app.js?v=20261130a" defer></script></head>
 <body>
 <header><div class="brand"><span class="brand-icon">◈</span><div>空間コンフォート<small>SHARP AIR • SPATIAL CLIMATE</small></div></div><span id="connection" role="status">接続しています…</span></header>
 <nav class="tabs" role="tablist" aria-label="画面切り替え"><button type="button" role="tab" id="tab-ops" data-tab="ops" aria-controls="main-content" aria-selected="true">快適モニター・操作</button><button type="button" role="tab" id="tab-settings" data-tab="settings" aria-controls="main-content" aria-selected="false">間取り・設定</button></nav>
@@ -51,6 +51,7 @@
 <label><input type="radio" name="feeling" value="too_loud">🔇 静かにして</label>
 <label><input type="radio" name="feeling" value="clear" checked>🔘 指定なし / 快適</label>
 </div><label for="feedback-comment">コメント（任意）</label><input id="feedback-comment" type="text" placeholder="気になることを入力してください"><small>送信した体感・コメントは、診断成功後にクリアされます。</small></fieldset><button id="tune" class="primary">今すぐAI診断実行（Tune）</button></section>
+  <section class="card" id="decision-card"><p class="eyebrow">AI DECISIONS</p><h2>判断の記録</h2><p class="muted" id="review-state">読み込み中…</p><p class="decision-alert" id="decision-alert" hidden></p><ol id="decision-list" class="decision-list"></ol></section>
   <section class="card"><p class="eyebrow">SENSOR NETWORK</p><div id="sensor-list">測定値を取得しています…</div><small id="updated" class="muted"></small></section>
 </aside>
 </main><div id="notice" role="status" aria-live="polite"></div>

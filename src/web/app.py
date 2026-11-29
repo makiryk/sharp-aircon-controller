@@ -14,6 +14,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.adapters.weather.client import fetch_weather, lookup_postal_code, normalize_postal
+from src.config import settings
+from src.core.decision_log import MAX_LIMIT as MAX_DECISIONS, read_decisions
 from src.core.interface_service import InterfaceService, build_interface_controller, layout_path
 from src.core.scheduler import AutoAirconController
 from src.domain.aircon import AirconControlCommand, UserFeedback
@@ -105,6 +107,17 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
     @app.get("/api/status")
     async def status():
         return await service.status()
+
+    @app.get("/api/decisions")
+    async def decisions(limit: int = 50, device: Optional[str] = None):
+        """自動制御の判断の記録（新しい順）と、レビューの状態（docs/ai_decision_spec.md 5.6）。"""
+        controller = service.controller
+        if device is not None and device not in {d.id for d in controller.aggregator.layout.devices}:
+            raise ValueError("間取りにない機器です")
+        if not 1 <= limit <= MAX_DECISIONS:
+            raise ValueError(f"limit は 1〜{MAX_DECISIONS} で指定してください")
+        records = await asyncio.to_thread(read_decisions, settings.decision_log_path, limit, device)
+        return {"records": records, "review": controller.review_status()}
 
     @app.post("/api/aircon/control")
     async def control(command: AirconControlCommand, device_id: Optional[str] = None):
