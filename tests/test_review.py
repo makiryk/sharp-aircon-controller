@@ -484,6 +484,31 @@ async def test_a_stop_and_restart_during_review_discards_the_old_decision():
     ctl.echonet_client.set_aircon_state.assert_not_called()
 
 
+async def test_a_stop_and_restart_during_the_first_stage_discards_the_proposal():
+    ctl = setup(warm(), None)
+
+    async def propose_while_stopped(snapshot):
+        ctl.set_auto_control(False)
+        ctl.set_auto_control(True)
+        return decision(target_temperature=27)
+    ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=propose_while_stopped)
+    await ctl.run_once(automatic=True)
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+async def test_a_stop_during_the_aircon_write_keeps_the_purifier_unwritten():
+    s = warm()
+    ctl = setup(s, decision(target_temperature=27, air_purifier_airflow="high"))
+
+    def aircon_write(ip, **values):
+        ctl.set_auto_control(False)
+        return True
+    ctl.echonet_client.set_aircon_state.side_effect = aircon_write
+    await ctl.run_once(automatic=True)
+    ctl.echonet_client.set_aircon_state.assert_called_once()
+    ctl.echonet_client.set_air_purifier_state.assert_not_called()
+
+
 def test_only_our_fixed_error_messages_are_kept():
     from src.core.scheduler import error_text
     assert error_text(RuntimeError("Aircon command rejected")) == "Aircon command rejected"

@@ -214,11 +214,12 @@ class AutoAirconController:
         """Propose under the lock, review outside it (manual control is never kept waiting), then take the
         lock again and write only if nobody changed the unit meanwhile (spec 5.5)."""
         pending, errors = [], []
+        generation = self.auto_control_generation  # before anything is read: a stop from here on wins
         async with self._lock:
             snapshots = await self.aggregator.collect_snapshots()
             for snapshot in snapshots:
                 try:
-                    pending.append(await self._propose(snapshot))
+                    pending.append(await self._propose(snapshot, generation))
                 except Exception as exc:  # one failing unit must not stop the others
                     logger.warning("エアコン %s の提案に失敗: %s", aircon_key(snapshot.aircon), exc)
                     errors.append(exc)
@@ -267,7 +268,7 @@ class AutoAirconController:
                 triggers.append(f"前回の操作から居住域の温度が {shift:+.1f}℃ 動いた")
         return triggers
 
-    async def _propose(self, snapshot: ClimateSpatialSnapshot) -> _PendingUnit:
+    async def _propose(self, snapshot: ClimateSpatialSnapshot, generation: int) -> _PendingUnit:
         key = aircon_key(snapshot.aircon)
         proposal = (await self.ai_engine.evaluate_climate(snapshot)).model_copy(deep=True)
         effective, forced = self._guard(proposal.model_copy(deep=True), snapshot, key, False)
@@ -295,7 +296,7 @@ class AutoAirconController:
         purifier = snapshot.air_purifier
         unit = _PendingUnit(snapshot, key, proposal, effective, triggers, skip, self._markers(key),
                             self.last_change_times.get(purifier_key(purifier)) if purifier else None,
-                            self.aggregator.layout, self.auto_control_generation)
+                            self.aggregator.layout, generation)
         if skip is None:
             unit.context = self._review_context(unit)
         return unit
@@ -438,7 +439,7 @@ class AutoAirconController:
                                    reasoning=(review.reasoning or "")[:600], error=review.error)
         written = False
         try:
-            written = await self._write(decision, snapshot, key, False)
+            written = await self._write(decision, snapshot, key, False, still_ok=lambda: self._still_automatic(unit))
         except Exception as exc:
             self._log_decision(snapshot, decision, key, False, False, None, written, error=error_text(exc),
                                extra=extra)
@@ -533,7 +534,10 @@ class AutoAirconController:
                 round(decision.commands.target_temperature)))
         return decision, forced_heat and decision.commands.mode == "heat"
 
-    async def _write(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot, key: str, dry_run: bool) -> bool:
+    async def _write(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot, key: str, dry_run: bool,
+                     still_ok=None) -> bool:
+        """still_ok (automatic cycles only) is asked before each device write, so a stop made while the
+        aircon write is in flight keeps the purifier write from starting."""
         written = False
         if decision.should_change and not dry_run:
             command = decision.commands
@@ -546,6 +550,8 @@ class AutoAirconController:
             if command.plasmacluster and command.plasmacluster != "keep":
                 ac_values["plasmacluster"] = command.plasmacluster
             if any(v is not None for v in ac_values.values()):
+                if still_ok is not None and not still_ok():
+                    return written
                 ok = await asyncio.to_thread(self.echonet_client.set_aircon_state,
                     snapshot.aircon.ip_address or settings.sharp_aircon_ip, **ac_values)
                 if not ok:
@@ -557,6 +563,8 @@ class AutoAirconController:
                 self._last_control_snapshots[key] = snapshot
                 written = True
             if purifier_change:
+                if still_ok is not None and not still_ok():
+                    return written
                 extras = {k: v for k, v in dict(humidification=command.purifier_humidification, mode=command.purifier_mode).items() if v is not None}
                 ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,
                     snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip, volume=airflow, **extras)
