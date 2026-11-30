@@ -30,7 +30,8 @@ REVIEW_PROMPT = SYSTEM_PROMPT + """
 - reasoning に判定の根拠を、user_message_ja に利用者向けの短い日本語説明を書きます。"""
 
 FAILURES_TO_STOP = 3
-# USD per 1M tokens (input, output incl. thinking). Unknown models are priced like the dearest known one.
+# USD per 1M tokens (input, output incl. thinking). A model missing here is never called: its cost
+# could not be bounded. Check https://ai.google.dev/gemini-api/docs/pricing when adding one.
 PRICES_USD = {"gemini-4-hydrogen": (1.50, 7.50), "gemini-3.8-flash": (1.50, 7.50)}
 
 
@@ -63,17 +64,17 @@ def usage_cost_jpy(model: str, usage: dict, jpy_per_usd: float) -> Optional[floa
     except (KeyError, TypeError, AttributeError):
         return None
     if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in [prompt, total] + parts) \
-            or total < prompt:
+            or total < prompt or model not in PRICES_USD:
         return None
     output = max(total - prompt, sum(parts))
-    price_in, price_out = PRICES_USD.get(model, max(PRICES_USD.values()))
+    price_in, price_out = PRICES_USD[model]
     return (prompt * price_in + output * price_out) / 1_000_000 * jpy_per_usd
 
 
 def worst_case_jpy(model: str, request_bytes: int, max_output_tokens: int, jpy_per_usd: float) -> float:
     """Upper bound of one call: no more input tokens than request bytes, no more output (thinking
     included) than maxOutputTokens."""
-    price_in, price_out = PRICES_USD.get(model, max(PRICES_USD.values()))
+    price_in, price_out = PRICES_USD[model]
     return (request_bytes * price_in + max_output_tokens * price_out) / 1_000_000 * jpy_per_usd
 
 
@@ -132,6 +133,7 @@ class ReviewBudget:
             day = data["day"]
             if not isinstance(day, str) or not _DAY.fullmatch(day):
                 raise ValueError("bad day")
+            datetime.strptime(day, "%Y-%m-%d")  # a real calendar date
             count, failures = _count(data["count"]), _count(data["failures"])
             if "month" in data:
                 month, spent = data["month"], _yen(data["spent_jpy"])
@@ -142,7 +144,7 @@ class ReviewBudget:
             self.day, self.count, self.failures, self.month, self.spent_jpy = day, count, failures, month, spent
         except FileNotFoundError:
             pass
-        except (ValueError, KeyError, TypeError, OSError) as exc:
+        except (ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
             logger.warning("レビューの回数ファイルを読めないため、上限まで使ったものとして扱います: %s", type(exc).__name__)
             self.day, self.count, self.failures = self.today(), self.max_per_day, 0
             self.month, self.spent_jpy = self.today()[:7], self.monthly_limit_jpy
@@ -206,12 +208,13 @@ class ReviewBudget:
         return self.reserve() is not None
 
     def settle(self, reservation: Optional[Reservation], cost_jpy: Optional[float]):
-        """Replace a reservation by the real cost (kept when the cost is unknown or above it, and when
-        the month has turned since: the call stays in its own month)."""
+        """Replace a reservation by the real cost (kept when the cost is unknown, and when the month has
+        turned since: the call stays in its own month). A cost above the reservation is recorded too."""
         self._roll()
-        if reservation is None or cost_jpy is None or reservation.month != self.month \
-                or cost_jpy >= reservation.amount:
+        if reservation is None or cost_jpy is None or reservation.month != self.month:
             return
+        if cost_jpy > reservation.amount:
+            logger.warning("レビュー1回の料金が見込みの上限を超えました（%.2f 円 > %.2f 円）", cost_jpy, reservation.amount)
         self.spent_jpy = max(0.0, self.spent_jpy - reservation.amount + cost_jpy)
         self._save()
 
@@ -280,6 +283,12 @@ class GeminiReviewEngine:
             return ReviewOutcome(status="no_key")
         started = time.monotonic()
         models = [self.model] + ([self.fallback_model] if self.fallback_model and self.fallback_model != self.model else [])
+        unpriced = [m for m in models if m not in PRICES_USD]
+        if unpriced:
+            logger.warning("料金の分からないモデル（%s）は呼びません", ", ".join(unpriced))
+            models = [m for m in models if m in PRICES_USD]
+            if not models:
+                return ReviewOutcome(status="failed", error="UnpricedModel")
         payload = self._payload(context)
         request_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         error = None

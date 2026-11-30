@@ -21,6 +21,8 @@ from tests.test_season import winter
 def review_on(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "review_enabled", True)
     monkeypatch.setattr(settings, "decision_log_path", str(tmp_path / "decisions.jsonl"))
+    monkeypatch.setitem(review_module.PRICES_USD, "m1", (1.5, 7.5))  # the dummy model names used below
+    monkeypatch.setitem(review_module.PRICES_USD, "m2", (1.5, 7.5))
     return tmp_path
 
 
@@ -562,13 +564,13 @@ def priced_reply(body, prompt=4000, output=300, thoughts=700):
     return httpx.Response(200, json=reply)
 
 
-def test_usage_cost_counts_everything_past_the_prompt_and_prices_unknown_models_high():
+def test_usage_cost_counts_everything_past_the_prompt_and_unknown_models_have_no_price():
     usage = {"promptTokenCount": 1_000_000, "candidatesTokenCount": 500_000, "thoughtsTokenCount": 500_000,
              "totalTokenCount": 2_000_000}
     assert review_module.usage_cost_jpy("gemini-4-hydrogen", usage, 100) == pytest.approx((1.5 + 7.5) * 100)
-    assert review_module.usage_cost_jpy("some-new-model", usage, 100) == pytest.approx((1.5 + 7.5) * 100)
+    assert review_module.usage_cost_jpy("some-new-model", usage, 100) is None
     # tokens the parts do not name (e.g. tool use) are still counted through the total
-    assert review_module.usage_cost_jpy("m", {"promptTokenCount": 0, "totalTokenCount": 1_000_000}, 100) \
+    assert review_module.usage_cost_jpy("m1", {"promptTokenCount": 0, "totalTokenCount": 1_000_000}, 100) \
         == pytest.approx(750)
 
 
@@ -604,9 +606,10 @@ def test_settle_lowers_the_reserve_to_the_real_cost_only(tmp_path):
     assert budget.spent_jpy == pytest.approx(1.25)
     second = budget.reserve(20)
     budget.settle(second, None)  # unknown cost keeps the reserve
-    budget.settle(second, 30)  # a cost above the reserve cannot have happened: keep the reserve
     assert budget.spent_jpy == pytest.approx(21.25)
-    assert budget.month_left_jpy() == pytest.approx(78.75)
+    third = budget.reserve(10)
+    budget.settle(third, 30)  # more than reserved: the real cost is what counts
+    assert budget.spent_jpy == pytest.approx(51.25)
 
 
 def test_calls_across_the_month_boundary_settle_in_their_own_month(monkeypatch, tmp_path):
@@ -626,6 +629,8 @@ def test_calls_across_the_month_boundary_settle_in_their_own_month(monkeypatch, 
     {"day": "yesterday", "count": 0, "failures": 0, "month": "MONTH", "spent_jpy": 0},
     {"day": "TODAY", "count": -3, "failures": 0, "month": "MONTH", "spent_jpy": 0},
     {"day": "TODAY", "count": 0, "failures": 0, "month": "MONTH", "spent_jpy": "1"},
+    {"day": "2026-13-99", "count": 0, "failures": 0, "month": "2026-13", "spent_jpy": 0},
+    {"day": "TODAY", "count": 0, "failures": 0, "month": "MONTH", "spent_jpy": 10 ** 400},
 ])
 def test_odd_values_in_the_state_file_mean_the_month_is_used_up(tmp_path, state):
     today = ReviewBudget.today()
@@ -694,3 +699,15 @@ async def test_engine_settles_a_billed_reply_that_fails_validation(monkeypatch, 
     outcome = await GeminiReviewEngine(api_key="k", model="gemini-4-hydrogen", fallback_model="",
                                        budget=budget).review({})
     assert outcome.status == "failed" and budget.spent_jpy == pytest.approx(1.35)  # settled, not the reserve
+
+
+async def test_engine_never_calls_a_model_without_a_price(monkeypatch, tmp_path):
+    calls = []
+    transport(monkeypatch, lambda request: calls.append(request.url.path) or priced_reply(OK_BODY))
+    budget = ReviewBudget(5, tmp_path / "s.json", monthly_limit_jpy=100, reserve_jpy=1)
+    only_unknown = GeminiReviewEngine(api_key="k", model="gemini-9-new", fallback_model="", budget=budget)
+    assert (await only_unknown.review({})).status == "failed" and not calls and budget.count == 0
+    with_known = GeminiReviewEngine(api_key="k", model="gemini-9-new", fallback_model="gemini-3.8-flash",
+                                    budget=budget)
+    assert (await with_known.review({})).status == "ok"
+    assert calls == ["/v1beta/models/gemini-3.8-flash:generateContent"]
