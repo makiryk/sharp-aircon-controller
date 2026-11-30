@@ -510,7 +510,7 @@ async function start(){try{layout=await api('/api/layout');loadHousehold();loadL
 async function pollLoop(){await poll();setTimeout(pollLoop,3000);}
 
 // ================= 判断の記録（提案 → レビュー → 操作。docs/ai_decision_spec.md 5.6） =================
-const REVIEW_LABELS={ok:'レビュー済み',skipped:'レビューなし',failed:'レビュー失敗',limit:'上限で停止',no_key:'キー未設定',stale_state:'手動操作を優先'};
+const REVIEW_LABELS={ok:'レビュー済み',skipped:'レビューなし',failed:'レビュー失敗',limit:'上限で停止',limit_month:'月の上限で停止',no_key:'キー未設定',stale_state:'手動操作を優先'};
 const VERDICT_LABELS={approve:'承認',modify:'修正',reject:'見送り'};
 function deviceName(id){return (layout?.devices||[]).find(d=>d.id===id)?.name||id||'エアコン';}
 function commandText(c){if(!c)return '';const v=k=>c[k]!=null&&c[k]!=='keep'?c[k]:null,parts=[];if(v('power')==='on')parts.push('電源ON');if(v('power')==='off')parts.push('電源OFF');if(v('mode'))parts.push({cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動'}[c.mode]||c.mode);if(v('target_temperature')!=null)parts.push(`${c.target_temperature}℃`);if(v('air_volume'))parts.push(`風量${c.air_volume}`);if(v('air_direction'))parts.push(`風向${c.air_direction}`);if(v('plasmacluster'))parts.push(`プラズマクラスター${c.plasmacluster==='on'?'ON':'OFF'}`);if(v('air_purifier_airflow'))parts.push(`清浄機の風量${c.air_purifier_airflow}`);if(v('purifier_humidification'))parts.push(`加湿${c.purifier_humidification==='on'?'ON':'OFF'}`);if(v('purifier_mode'))parts.push(`清浄機${c.purifier_mode}`);return parts.join('・');}
@@ -531,7 +531,7 @@ function wanted(r){return !!r.proposal&&(r.proposal.should_change||r.proposal.un
 function idleStreaks(records){const streak={},done=new Set();for(const r of records){if(done.has(r.device)||r.dry_run)continue;if(r.written||!wanted(r)){done.add(r.device);continue;}streak[r.device]=(streak[r.device]||0)+1;}return streak;}
 async function pollDecisions(){
   try{const data=await api('/api/decisions?limit=30');const v=data.review||{};
-    $('review-state').textContent=!v.enabled?'自動運転は一次判断をそのまま適用しています':!v.configured?'レビュー用のキーが未設定のため、自動運転では操作しません':`レビュー: ${v.model} ・ 今日の残り ${v.remaining_today}/${v.max_per_day} 回`;
+    $('review-state').textContent=!v.enabled?'自動運転は一次判断をそのまま適用しています':!v.configured?'レビュー用のキーが未設定のため、自動運転では操作しません':`レビュー: ${v.model} ・ 今日の残り ${v.remaining_today}/${v.max_per_day} 回 ・ 今月の残り ${v.month_left_jpy}/${v.monthly_limit_jpy} 円`;
     const long=Object.entries(idleStreaks(data.records)).filter(([,n])=>n>=3);
     $('decision-alert').hidden=!(v.enabled&&long.length);$('decision-alert').textContent=long.map(([d,n])=>`${deviceName(d)}は${n}周続けて操作していません`).join('、')+(long.length?'。今すぐ変えたいときは「今すぐAI診断実行（Tune）」を使ってください':'');
     $('decision-list').replaceChildren(...data.records.slice(0,8).map(decisionItem));

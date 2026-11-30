@@ -551,3 +551,86 @@ def test_budget_resumes_once_the_state_file_can_be_written_again(monkeypatch, tm
     saves["fail"] = False
     assert budget.remaining() == 9  # the call counted while unsaved is kept
     assert json.loads((tmp_path / "review_state.json").read_text(encoding="utf-8"))["count"] == 1
+
+
+# ---------------- monthly yen limit (credits must cover the Alexa skill too) ----------------
+
+def priced_reply(body, prompt=4000, output=300, thoughts=700):
+    reply = gemini_reply(body).json()
+    reply["usageMetadata"] = {"promptTokenCount": prompt, "candidatesTokenCount": output,
+                              "thoughtsTokenCount": thoughts}
+    return httpx.Response(200, json=reply)
+
+
+def test_usage_cost_counts_thinking_as_output_and_prices_unknown_models_high():
+    usage = {"promptTokenCount": 1_000_000, "candidatesTokenCount": 500_000, "thoughtsTokenCount": 500_000}
+    assert review_module.usage_cost_jpy("gemini-4-hydrogen", usage, 100) == pytest.approx((1.5 + 7.5) * 100)
+    assert review_module.usage_cost_jpy("some-new-model", usage, 100) == pytest.approx((1.5 + 7.5) * 100)
+    assert review_module.usage_cost_jpy("gemini-4-hydrogen", {}, 100) is None
+
+
+def test_budget_stops_for_the_month_before_the_yen_limit(monkeypatch, tmp_path):
+    path = tmp_path / "s.json"
+    budget = ReviewBudget(48, path, monthly_limit_jpy=25, reserve_jpy=10)
+    assert budget.take() and budget.take()
+    assert budget.refusal() == "limit_month" and not budget.take()  # 20 + 10 would pass 25
+    assert ReviewBudget(48, path, monthly_limit_jpy=25, reserve_jpy=10).refusal() == "limit_month"  # restart
+    monkeypatch.setattr(ReviewBudget, "today", staticmethod(lambda: "2099-02-01"))
+    assert ReviewBudget(48, path, monthly_limit_jpy=25, reserve_jpy=10).refusal() is None  # next month
+
+
+def test_settle_replaces_the_reserve_and_unknown_cost_keeps_it(tmp_path):
+    budget = ReviewBudget(48, tmp_path / "s.json", monthly_limit_jpy=100, reserve_jpy=10)
+    budget.take()
+    budget.settle(1.25)
+    assert budget.spent_jpy == pytest.approx(1.25)
+    budget.take()
+    budget.settle(None)
+    assert budget.spent_jpy == pytest.approx(11.25)
+    assert budget.month_left_jpy() == pytest.approx(88.75)
+
+
+def test_settle_after_the_month_turned_does_not_touch_the_new_month(monkeypatch, tmp_path):
+    budget = ReviewBudget(48, tmp_path / "s.json", monthly_limit_jpy=100, reserve_jpy=10)
+    budget.take()
+    monkeypatch.setattr(ReviewBudget, "today", staticmethod(lambda: "2099-02-01"))
+    budget.settle(1.0)
+    assert budget.spent_jpy == 0
+
+
+def test_old_state_file_and_broken_file_for_the_month(tmp_path):
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"day": ReviewBudget.today(), "count": 3, "failures": 0}), encoding="utf-8")
+    assert ReviewBudget(48, old, monthly_limit_jpy=100, reserve_jpy=10).month_left_jpy() == pytest.approx(70)
+    broken = tmp_path / "broken.json"
+    broken.write_text("{", encoding="utf-8")
+    assert ReviewBudget(48, broken, monthly_limit_jpy=100, reserve_jpy=10).month_left_jpy() == 0
+
+
+async def test_engine_settles_from_usage_metadata(monkeypatch, tmp_path):
+    transport(monkeypatch, lambda request: priced_reply(OK_BODY))
+    monkeypatch.setattr(settings, "review_jpy_per_usd", 100)
+    budget = ReviewBudget(5, tmp_path / "s.json", monthly_limit_jpy=100, reserve_jpy=10)
+    outcome = await GeminiReviewEngine(api_key="k", model="gemini-4-hydrogen", fallback_model="",
+                                       budget=budget).review({})
+    assert outcome.status == "ok"
+    assert budget.spent_jpy == pytest.approx((4000 * 1.5 + 1000 * 7.5) / 1_000_000 * 100)
+
+
+async def test_engine_settles_a_billed_reply_that_fails_validation(monkeypatch, tmp_path):
+    transport(monkeypatch, lambda request: priced_reply({"verdict": "maybe"}))
+    monkeypatch.setattr(settings, "review_jpy_per_usd", 100)
+    budget = ReviewBudget(5, tmp_path / "s.json", monthly_limit_jpy=100, reserve_jpy=10)
+    outcome = await GeminiReviewEngine(api_key="k", model="gemini-4-hydrogen", fallback_model="",
+                                       budget=budget).review({})
+    assert outcome.status == "failed" and budget.spent_jpy < 10
+
+
+async def test_engine_and_cycle_report_the_monthly_limit(monkeypatch, tmp_path):
+    calls = []
+    transport(monkeypatch, lambda request: calls.append(1) or priced_reply(OK_BODY))
+    budget = ReviewBudget(5, tmp_path / "s.json", monthly_limit_jpy=5, reserve_jpy=10)
+    outcome = await GeminiReviewEngine(api_key="k", model="m1", fallback_model="m2", budget=budget).review({})
+    assert outcome.status == "limit_month" and not calls
+    from src.core.scheduler import MESSAGES
+    assert "料金の上限" in MESSAGES["limit_month"]

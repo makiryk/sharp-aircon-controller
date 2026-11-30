@@ -28,6 +28,8 @@ REVIEW_PROMPT = SYSTEM_PROMPT + """
 - reasoning に判定の根拠を、user_message_ja に利用者向けの短い日本語説明を書きます。"""
 
 FAILURES_TO_STOP = 3
+# USD per 1M tokens (input, output incl. thinking). Unknown models are priced like the dearest known one.
+PRICES_USD = {"gemini-4-hydrogen": (1.50, 7.50), "gemini-3.8-flash": (1.50, 7.50)}
 
 
 class ReviewResponse(BaseModel):
@@ -39,7 +41,7 @@ class ReviewResponse(BaseModel):
 
 @dataclass
 class ReviewOutcome:
-    status: str  # ok | failed | limit | no_key
+    status: str  # ok | failed | limit | limit_month | no_key
     verdict: Optional[str] = None
     commands: Optional[AirconControlCommand] = None
     reasoning: str = ""
@@ -49,17 +51,35 @@ class ReviewOutcome:
     error: Optional[str] = None  # HTTP status code or exception type only
 
 
+def usage_cost_jpy(model: str, usage: dict, jpy_per_usd: float) -> Optional[float]:
+    """Cost of one call from its usageMetadata, or None when the response carried no token counts."""
+    try:
+        prompt = int(usage["promptTokenCount"])
+        output = int(usage.get("candidatesTokenCount", 0)) + int(usage.get("thoughtsTokenCount", 0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    price_in, price_out = PRICES_USD.get(model, max(PRICES_USD.values()))
+    return (prompt * price_in + output * price_out) / 1_000_000 * jpy_per_usd
+
+
 @dataclass
 class ReviewBudget:
-    """Calls per JST day, counted before each call (failures and fallback retries included), and kept
-    in a small state file so a restart does not reset it. Stops for the day after repeated failures."""
+    """Calls per JST day and yen per JST month, kept in a small state file so a restart does not reset
+    them. Each call is charged a reserve before it is made (failures and fallback retries included);
+    a call that reports its token counts is then settled at its real cost. Stops for the day after
+    repeated failures."""
     max_per_day: int
     path: Optional[Path] = None
+    monthly_limit_jpy: float = field(default_factory=lambda: settings.review_monthly_limit_jpy)
+    reserve_jpy: float = field(default_factory=lambda: settings.review_reserve_jpy)
     day: str = ""
     count: int = 0
     failures: int = 0
+    month: str = ""
+    spent_jpy: float = 0.0
     _loaded: bool = field(default=False, repr=False)
     _unsaved: bool = field(default=False, repr=False)
+    _reserved_month: str = field(default="", repr=False)
 
     @staticmethod
     def today() -> str:
@@ -74,17 +94,24 @@ class ReviewBudget:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self.day, self.count, self.failures = str(data["day"]), int(data["count"]), int(data["failures"])
+            if "month" in data:
+                self.month, self.spent_jpy = str(data["month"]), float(data["spent_jpy"])
+            else:  # a file from before the monthly limit: charge today's calls at the reserve
+                self.month, self.spent_jpy = self.day[:7], self.count * self.reserve_jpy
         except FileNotFoundError:
             pass
         except (ValueError, KeyError, TypeError, OSError) as exc:
             logger.warning("レビューの回数ファイルを読めないため、上限まで使ったものとして扱います: %s", type(exc).__name__)
             self.day, self.count, self.failures = self.today(), self.max_per_day, 0
+            self.month, self.spent_jpy = self.today()[:7], self.monthly_limit_jpy
 
     def _roll(self):
         self._load()
         today = self.today()
         if self.day != today:
             self.day, self.count, self.failures = today, 0, 0
+        if self.month != today[:7]:
+            self.month, self.spent_jpy = today[:7], 0.0
 
     def _save(self):
         if self.path is None:
@@ -92,7 +119,8 @@ class ReviewBudget:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(json.dumps({"day": self.day, "count": self.count, "failures": self.failures}),
+            tmp.write_text(json.dumps({"day": self.day, "count": self.count, "failures": self.failures,
+                                       "month": self.month, "spent_jpy": round(self.spent_jpy, 4)}),
                            encoding="utf-8")
             tmp.replace(self.path)
             self._unsaved = False
@@ -111,12 +139,35 @@ class ReviewBudget:
             self._save()  # retry: once the state file can be written again, reviews resume
         return 0 if self.stopped() or self._unsaved else max(0, self.max_per_day - self.count)
 
-    def take(self) -> bool:
+    def month_left_jpy(self) -> float:
+        self._roll()
+        return max(0.0, self.monthly_limit_jpy - self.spent_jpy)
+
+    def refusal(self) -> Optional[str]:
+        """Why the next call may not be made: "limit" (day), "limit_month" (yen), or None."""
         if self.remaining() <= 0:
+            return "limit"
+        if self.spent_jpy + self.reserve_jpy > self.monthly_limit_jpy:
+            return "limit_month"
+        return None
+
+    def take(self) -> bool:
+        if self.refusal():
             return False
         self.count += 1
+        self.spent_jpy += self.reserve_jpy
+        self._reserved_month = self.month
         self._save()
         return not self._unsaved
+
+    def settle(self, cost_jpy: Optional[float]):
+        """Replace the reserve of the call just made by its real cost (kept when the cost is unknown)."""
+        reserved_in = self._reserved_month
+        self._roll()
+        if cost_jpy is None or reserved_in != self.month:  # a call across midnight stays in its own month
+            return
+        self.spent_jpy = max(0.0, self.spent_jpy - self.reserve_jpy + cost_jpy)
+        self._save()
 
     def succeeded(self):
         self._roll()
@@ -135,8 +186,8 @@ def log_review_setup(mock_mode: bool = False):
     if not settings.review_enabled:
         logger.info("自動運転は一次判断をそのまま適用します（REVIEW_ENABLED=false）")
     elif mock_mode or settings.gemini_review_api_key:
-        logger.info("自動運転は提案とレビューの二段で判断します（レビューのモデル: %s、1日の上限: %s 回）",
-                    settings.gemini_review_model, settings.review_max_per_day)
+        logger.info("自動運転は提案とレビューの二段で判断します（レビューのモデル: %s、1日の上限: %s 回、月の上限: %s 円）",
+                    settings.gemini_review_model, settings.review_max_per_day, settings.review_monthly_limit_jpy)
     else:
         logger.warning("REVIEW_ENABLED ですが GEMINI_REVIEW_API_KEY が空のため、自動運転では操作しません")
 
@@ -185,10 +236,11 @@ class GeminiReviewEngine:
         models = [self.model] + ([self.fallback_model] if self.fallback_model and self.fallback_model != self.model else [])
         error = None
         for index, model in enumerate(models):
-            if not self.budget.take():
+            refusal = self.budget.refusal()
+            if refusal or not self.budget.take():
                 if index:  # the first model failed and no call is left for the fallback
                     self.budget.failed()
-                return ReviewOutcome(status="limit", error=error, model=models[index - 1] if index else None,
+                return ReviewOutcome(status=refusal or "limit", error=error, model=models[index - 1] if index else None,
                                      elapsed_ms=int((time.monotonic() - started) * 1000))
             try:
                 parsed = await self._request(model, context)
@@ -220,7 +272,11 @@ class GeminiReviewEngine:
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": self.api_key}, json=payload)
             response.raise_for_status()
-        parts = response.json()["candidates"][0]["content"]["parts"]
+        body = response.json()
+        # Settle before parsing: a reply that fails validation was still billed.
+        self.budget.settle(usage_cost_jpy(model, body.get("usageMetadata") or {}, settings.review_jpy_per_usd)
+                           if isinstance(body, dict) else None)
+        parts = body["candidates"][0]["content"]["parts"]
         parsed = ReviewResponse.model_validate_json("".join(p.get("text", "") for p in parts), strict=True)
         validate_commands(parsed.commands)
         return parsed
