@@ -49,8 +49,10 @@ class Settings(BaseModel):
     review_max_per_day: int = int(os.getenv("REVIEW_MAX_PER_DAY", "48"))
     # 月の料金の上限（円、JST の月）。1回ごとに実際のトークン数から料金を計算し、達したらその月はレビューしない
     review_monthly_limit_jpy: float = float(os.getenv("REVIEW_MONTHLY_LIMIT_JPY", "1200"))
-    # 1回の呼び出しの前に仮に引いておく額（円）と、料金の換算に使うレート（円/ドル。高めにしておく）
+    # 1回の呼び出しの前に仮に引いておく額の下限（円。実際は入力の大きさと出力の上限から求めた最悪の額を引く）、
+    # 出力（思考を含む）のトークンの上限、料金の換算に使うレート（円/ドル。高めにしておく）
     review_reserve_jpy: float = float(os.getenv("REVIEW_RESERVE_JPY", "10"))
+    review_max_output_tokens: int = int(os.getenv("REVIEW_MAX_OUTPUT_TOKENS", "8192"))
     review_jpy_per_usd: float = float(os.getenv("REVIEW_JPY_PER_USD", "170"))
     review_timeout_seconds: float = float(os.getenv("REVIEW_TIMEOUT_SECONDS", "30"))
     review_history_records: int = int(os.getenv("REVIEW_HISTORY_RECORDS", "12"))

@@ -2,6 +2,8 @@
 import asyncio
 import json
 import logging
+import math
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -52,22 +54,57 @@ class ReviewOutcome:
 
 
 def usage_cost_jpy(model: str, usage: dict, jpy_per_usd: float) -> Optional[float]:
-    """Cost of one call from its usageMetadata, or None when the response carried no token counts."""
+    """Cost of one call from its usageMetadata, or None when the counts are missing or inconsistent
+    (the reserve is then kept). Everything past the prompt (answer, thinking, tool tokens) is priced
+    as output."""
     try:
-        prompt = int(usage["promptTokenCount"])
-        output = int(usage.get("candidatesTokenCount", 0)) + int(usage.get("thoughtsTokenCount", 0))
-    except (KeyError, TypeError, ValueError):
+        prompt, total = usage["promptTokenCount"], usage["totalTokenCount"]
+        parts = [usage.get("candidatesTokenCount", 0), usage.get("thoughtsTokenCount", 0)]
+    except (KeyError, TypeError, AttributeError):
         return None
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in [prompt, total] + parts) \
+            or total < prompt:
+        return None
+    output = max(total - prompt, sum(parts))
     price_in, price_out = PRICES_USD.get(model, max(PRICES_USD.values()))
     return (prompt * price_in + output * price_out) / 1_000_000 * jpy_per_usd
+
+
+def worst_case_jpy(model: str, request_bytes: int, max_output_tokens: int, jpy_per_usd: float) -> float:
+    """Upper bound of one call: no more input tokens than request bytes, no more output (thinking
+    included) than maxOutputTokens."""
+    price_in, price_out = PRICES_USD.get(model, max(PRICES_USD.values()))
+    return (request_bytes * price_in + max_output_tokens * price_out) / 1_000_000 * jpy_per_usd
+
+
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _count(value) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError("bad count")
+    return value
+
+
+def _yen(value) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        raise ValueError("bad amount")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class Reservation:
+    month: str
+    amount: float
 
 
 @dataclass
 class ReviewBudget:
     """Calls per JST day and yen per JST month, kept in a small state file so a restart does not reset
-    them. Each call is charged a reserve before it is made (failures and fallback retries included);
-    a call that reports its token counts is then settled at its real cost. Stops for the day after
-    repeated failures."""
+    them. Each call reserves its worst-case cost before it is made (failures and fallback retries
+    included) and is settled at its real cost when the reply reports token counts, so the saved
+    amount never falls below what was spent. Stops for the day after repeated failures. Without a
+    state file it refuses paid calls, since the monthly amount would reset on every restart."""
     max_per_day: int
     path: Optional[Path] = None
     monthly_limit_jpy: float = field(default_factory=lambda: settings.review_monthly_limit_jpy)
@@ -79,7 +116,6 @@ class ReviewBudget:
     spent_jpy: float = 0.0
     _loaded: bool = field(default=False, repr=False)
     _unsaved: bool = field(default=False, repr=False)
-    _reserved_month: str = field(default="", repr=False)
 
     @staticmethod
     def today() -> str:
@@ -93,11 +129,17 @@ class ReviewBudget:
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            self.day, self.count, self.failures = str(data["day"]), int(data["count"]), int(data["failures"])
+            day = data["day"]
+            if not isinstance(day, str) or not _DAY.fullmatch(day):
+                raise ValueError("bad day")
+            count, failures = _count(data["count"]), _count(data["failures"])
             if "month" in data:
-                self.month, self.spent_jpy = str(data["month"]), float(data["spent_jpy"])
+                month, spent = data["month"], _yen(data["spent_jpy"])
+                if month != day[:7]:
+                    raise ValueError("bad month")
             else:  # a file from before the monthly limit: charge today's calls at the reserve
-                self.month, self.spent_jpy = self.day[:7], self.count * self.reserve_jpy
+                month, spent = day[:7], count * self.reserve_jpy
+            self.day, self.count, self.failures, self.month, self.spent_jpy = day, count, failures, month, spent
         except FileNotFoundError:
             pass
         except (ValueError, KeyError, TypeError, OSError) as exc:
@@ -143,30 +185,34 @@ class ReviewBudget:
         self._roll()
         return max(0.0, self.monthly_limit_jpy - self.spent_jpy)
 
-    def refusal(self) -> Optional[str]:
-        """Why the next call may not be made: "limit" (day), "limit_month" (yen), or None."""
+    def refusal(self, amount: Optional[float] = None) -> Optional[str]:
+        """Why a call costing at most `amount` may not be made: "limit" (day), "limit_month" (yen), or None."""
         if self.remaining() <= 0:
             return "limit"
-        if self.spent_jpy + self.reserve_jpy > self.monthly_limit_jpy:
+        if self.path is None or self.spent_jpy + max(self.reserve_jpy, amount or 0.0) > self.monthly_limit_jpy:
             return "limit_month"
         return None
 
-    def take(self) -> bool:
-        if self.refusal():
-            return False
+    def reserve(self, amount: Optional[float] = None) -> Optional[Reservation]:
+        amount = max(self.reserve_jpy, amount or 0.0)
+        if self.refusal(amount):
+            return None
         self.count += 1
-        self.spent_jpy += self.reserve_jpy
-        self._reserved_month = self.month
+        self.spent_jpy += amount
         self._save()
-        return not self._unsaved
+        return None if self._unsaved else Reservation(self.month, amount)
 
-    def settle(self, cost_jpy: Optional[float]):
-        """Replace the reserve of the call just made by its real cost (kept when the cost is unknown)."""
-        reserved_in = self._reserved_month
+    def take(self) -> bool:
+        return self.reserve() is not None
+
+    def settle(self, reservation: Optional[Reservation], cost_jpy: Optional[float]):
+        """Replace a reservation by the real cost (kept when the cost is unknown or above it, and when
+        the month has turned since: the call stays in its own month)."""
         self._roll()
-        if cost_jpy is None or reserved_in != self.month:  # a call across midnight stays in its own month
+        if reservation is None or cost_jpy is None or reservation.month != self.month \
+                or cost_jpy >= reservation.amount:
             return
-        self.spent_jpy = max(0.0, self.spent_jpy - self.reserve_jpy + cost_jpy)
+        self.spent_jpy = max(0.0, self.spent_jpy - reservation.amount + cost_jpy)
         self._save()
 
     def succeeded(self):
@@ -234,16 +280,20 @@ class GeminiReviewEngine:
             return ReviewOutcome(status="no_key")
         started = time.monotonic()
         models = [self.model] + ([self.fallback_model] if self.fallback_model and self.fallback_model != self.model else [])
+        payload = self._payload(context)
+        request_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         error = None
         for index, model in enumerate(models):
-            refusal = self.budget.refusal()
-            if refusal or not self.budget.take():
+            worst = worst_case_jpy(model, request_bytes, settings.review_max_output_tokens, settings.review_jpy_per_usd)
+            refusal = self.budget.refusal(worst)
+            reservation = None if refusal else self.budget.reserve(worst)
+            if reservation is None:
                 if index:  # the first model failed and no call is left for the fallback
                     self.budget.failed()
                 return ReviewOutcome(status=refusal or "limit", error=error, model=models[index - 1] if index else None,
                                      elapsed_ms=int((time.monotonic() - started) * 1000))
             try:
-                parsed = await self._request(model, context)
+                parsed = await self._request(model, payload, reservation)
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
                 error = _describe(exc)
                 if index + 1 < len(models) and _transient(exc):
@@ -262,11 +312,17 @@ class GeminiReviewEngine:
         self.budget.failed()
         return ReviewOutcome(status="failed", error=error, elapsed_ms=int((time.monotonic() - started) * 1000))
 
-    async def _request(self, model: str, context: dict) -> ReviewResponse:
-        payload = {"systemInstruction": {"parts": [{"text": REVIEW_PROMPT}]},
-                   "contents": [{"parts": [{"text": json.dumps(context, default=str, ensure_ascii=False)}]}],
-                   "generationConfig": {"responseMimeType": "application/json",
-                                        "responseSchema": _response_schema()}}
+    @staticmethod
+    def _payload(context: dict) -> dict:
+        # maxOutputTokens bounds the answer and the thinking together, so one call cannot cost more
+        # than the amount reserved for it.
+        return {"systemInstruction": {"parts": [{"text": REVIEW_PROMPT}]},
+                "contents": [{"parts": [{"text": json.dumps(context, default=str, ensure_ascii=False)}]}],
+                "generationConfig": {"responseMimeType": "application/json",
+                                     "responseSchema": _response_schema(),
+                                     "maxOutputTokens": settings.review_max_output_tokens}}
+
+    async def _request(self, model: str, payload: dict, reservation) -> ReviewResponse:
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout_seconds, connect=5.0)) as client:
             response = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -274,8 +330,8 @@ class GeminiReviewEngine:
             response.raise_for_status()
         body = response.json()
         # Settle before parsing: a reply that fails validation was still billed.
-        self.budget.settle(usage_cost_jpy(model, body.get("usageMetadata") or {}, settings.review_jpy_per_usd)
-                           if isinstance(body, dict) else None)
+        self.budget.settle(reservation, usage_cost_jpy(model, body.get("usageMetadata") or {},
+                                                       settings.review_jpy_per_usd) if isinstance(body, dict) else None)
         parts = body["candidates"][0]["content"]["parts"]
         parsed = ReviewResponse.model_validate_json("".join(p.get("text", "") for p in parts), strict=True)
         validate_commands(parsed.commands)
