@@ -35,6 +35,7 @@ MESSAGES = {
     "stale": "エアコンの最新状態を取得できないため、レビューせず現状を維持します",
     "no_key": "レビュー用のキーが設定されていないため、操作しません",
     "limit": "1日のレビューの上限に達したため、操作しません",
+    "limit_month": "今月のレビューの料金の上限に達したため、操作しません",
     "failed": "レビューに失敗したため、操作しません",
     "stale_state": "レビューの間に機器が操作されたため、今回は操作しません",
     "reject": "レビューで見送りと判断したため、操作しません",
@@ -187,7 +188,9 @@ class AutoAirconController:
         return {"enabled": settings.review_enabled, "configured": bool(engine and engine.configured),
                 "model": engine.model if engine else None,
                 "remaining_today": engine.budget.remaining() if engine else None,
-                "max_per_day": engine.budget.max_per_day if engine else None}
+                "max_per_day": engine.budget.max_per_day if engine else None,
+                "month_left_jpy": round(engine.budget.month_left_jpy()) if engine else None,
+                "monthly_limit_jpy": engine.budget.monthly_limit_jpy if engine else None}
 
     async def run_all(self, force=False, dry_run=False, user_feedback=None,
                       automatic=False) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
