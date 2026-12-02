@@ -418,8 +418,30 @@ async def test_hot_feedback_gets_its_own_message():
     assert "暑いとの申告があるため" in result.reasoning
 
 
-async def test_stopping_a_heating_unit_sends_no_mode():
-    ctl = run_with(winter(temp=24.0, mode="heat", target=22), decision(power="off", mode="heat"))
+@pytest.mark.parametrize("mode", ["heat", "fan", "cool"])
+async def test_power_off_sends_nothing_but_off(mode):
+    s = winter(temp=24.0, mode=mode, target=26)
+    ctl = run_with(s, decision(power="off", mode="heat", target_temperature=21, air_volume="low", air_direction="lower"))
     await ctl.run_once()
     kwargs = ctl.echonet_client.set_aircon_state.call_args.kwargs
-    assert kwargs["power"] == "off" and kwargs.get("mode") is None
+    assert kwargs["power"] == "off"
+    assert all(kwargs.get(k) is None for k in ("mode", "temp", "volume", "direction"))
+
+
+async def test_power_off_in_the_mode_buffer_sends_no_lone_settings():
+    s = winter(temp=24.0, mode="cool", target=26)
+    ctl = run_with(s, decision(power="off", mode="heat", target_temperature=21, air_volume="low"))
+    ctl.last_mode_change_times["127.0.0.1"] = datetime.now(timezone.utc) - timedelta(minutes=50)
+    await ctl.run_once()
+    call = ctl.echonet_client.set_aircon_state.call_args
+    assert call is None or all(call.kwargs.get(k) is None for k in ("temp", "volume", "direction"))
+
+
+async def test_plasmacluster_is_not_sent_to_a_stopped_unit():
+    ctl = run_with(stopped_fan(), decision(power="on", mode="heat", target_temperature=21, plasmacluster="on"))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert result.user_message_ja == "部屋が十分暖かいため、暖房は入れません"
+    ctl = run_with(stopped_fan(), decision(plasmacluster="on"))
+    await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()

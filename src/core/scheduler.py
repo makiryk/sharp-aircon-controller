@@ -623,9 +623,13 @@ class AutoAirconController:
         """In the cold season never start cooling/drying, and bring a unit left cooling back to heating."""
         command, aircon = decision.commands, snapshot.aircon
         # Gemini must answer every field and may say "keep"; treat it as "no change" before judging.
-        for field in ("power", "mode", "air_volume", "air_direction"):
+        for field in ("power", "mode", "air_volume", "air_direction", "plasmacluster", "air_purifier_airflow"):
             if getattr(command, field) == "keep":
                 setattr(command, field, None)
+        if command.power == "off":
+            # The schema makes Gemini fill every field; sent with "off" they would only rewrite the unit's
+            # remembered mode and setting (and could slip past the rules below).
+            command.mode = command.target_temperature = command.air_volume = command.air_direction = None
         if not is_cold_season(snapshot):
             return False
         forced = False
@@ -664,8 +668,6 @@ class AutoAirconController:
         # The warm-room rule and the switch back to heating read the room the same way, so they never
         # disagree (a ceiling-skewed human_zone_temp could call a warm room cold).
         room_cold = math.isfinite(t) and 0 < t < settings.winter_heat_below_temp and not (feels_warm or warm_room)
-        if command.power == "off":
-            command.mode = None  # a mode sent with "off" only rewrites the unit's remembered mode
         # Starting (or switching to) heating in a room that is already warm is never wanted: the first
         # stage tended to "get ahead of the evening chill" at 24-25 degrees (spec 4.3). Applies to forced
         # tuning too; a person who wants heat says so ("寒い") or uses the direct control.
