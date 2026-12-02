@@ -491,6 +491,11 @@ class AutoAirconController:
         forced_heat = self._apply_season_guard(decision, snapshot, user_feedback, key, force)
         if decision.commands.plasmacluster == "keep":
             decision.commands.plasmacluster = None
+        if not snapshot.aircon.is_on and decision.commands.power != "on":
+            # A stopped unit stays stopped; settings sent to it change nothing the family feels and were
+            # rewritten every cycle.
+            self._drop(decision, ("power", "mode", "target_temperature", "air_volume", "air_direction",
+                                  "plasmacluster"), "停止中のエアコンの設定は変えません")
         # B3 supports integer Celsius; round toward the present setting.
         target = decision.commands.target_temperature
         if target is not None and math.isfinite(target):
@@ -632,6 +637,17 @@ class AutoAirconController:
         feels_warm = feeling in ("hot", "humid") or (not explicit and any(w in comment for w in ("暑", "蒸し")))
         t = snapshot.human_zone_temp
         room_cold = math.isfinite(t) and 0 < t < settings.winter_heat_below_temp and not feels_warm
+        # Starting (or switching to) heating in a room that is already warm is never wanted: the first
+        # stage tended to "get ahead of the evening chill" at 24-25 degrees (spec 3.3).
+        heat_after = command.mode == "heat" or (command.mode is None and aircon.operation_mode == "heat")
+        starts_heat = heat_after and (
+            (not aircon.is_on and command.power == "on") or (aircon.is_on and command.mode == "heat"))
+        if (starts_heat and not force and not feels_cold and math.isfinite(t)
+                and t >= settings.winter_heat_below_temp):
+            command.power = command.mode = command.target_temperature = None
+            command.air_volume = command.air_direction = None
+            decision.reasoning += f"。居住域が{t:.1f}℃と暖かいため、暖房は入れません"
+            decision.user_message_ja = "部屋が十分暖かいため、暖房は入れません"
         if (aircon.is_on and not aircon.stale and command.power != "off" and command.mode is None
                 and cooling_now and (feels_cold or room_cold)
                 and (force or not (self._mode_recently_changed(key) or self._recently_changed(key)))):

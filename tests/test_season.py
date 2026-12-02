@@ -252,3 +252,40 @@ async def test_decision_log_failure_does_not_stop_control(monkeypatch, tmp_path)
     ctl = run_with(winter())
     _, result = await ctl.run_once()
     assert result.commands.mode == "heat"
+
+
+# ---------------- no heating in a warm room (2026-11-30〜12-02: "heat 21 to get ahead of the chill" at 24.5) ----------------
+
+def stopped_fan(temp=24.5):
+    s = winter(temp=temp, humidity=45, mode="fan", target=21)
+    s.aircon.is_on = False
+    return s
+
+
+async def test_winter_warm_room_is_not_started_in_heating():
+    ctl = run_with(stopped_fan(), decision(power="on", mode="heat", target_temperature=21, air_volume="low"))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert not result.should_change and "暖房は入れません" in result.user_message_ja
+
+
+async def test_winter_running_unit_in_a_warm_room_does_not_switch_to_heating():
+    s = winter(temp=24.0, humidity=45, mode="fan", target=None)
+    ctl = run_with(s, decision(mode="heat", target_temperature=21))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert not result.should_change
+
+
+@pytest.mark.parametrize("temp,feedback", [(21.0, None), (24.5, {"feeling": "cold"}), (24.5, {"comment": "寒い"})])
+async def test_winter_heating_still_starts_when_cold(temp, feedback):
+    ctl = run_with(stopped_fan(temp), decision(power="on", mode="heat", target_temperature=21, air_volume="low"))
+    await ctl.run_once(user_feedback=feedback)
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["mode"] == "heat"
+
+
+async def test_settings_are_not_sent_to_a_stopped_unit():
+    ctl = run_with(stopped_fan(), decision(air_volume="low", target_temperature=24))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert not result.should_change and "停止中のエアコンの設定は変えません" in result.reasoning
