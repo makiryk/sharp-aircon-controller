@@ -380,7 +380,46 @@ async def test_a_held_start_leaves_no_settings_on_the_stopped_unit():
     s = stopped_fan(21.0)
     s.aircon.operation_mode = "heat"
     ctl = run_with(s, decision(power="on", mode="heat", target_temperature=22, air_volume="low"))
-    from datetime import datetime, timezone
     ctl.last_mode_change_times["127.0.0.1"] = datetime.now(timezone.utc)
     await ctl.run_once()
     ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+# ---------------- second review follow-ups ----------------
+
+async def test_warm_room_and_switch_back_to_heat_read_the_room_alike():
+    s = winter(temp=24.0, mode="cool", target=26)
+    s.human_zone_temp = 22.0  # e.g. a ceiling reading pulled the zone average down
+    ctl = run_with(s, decision(mode="heat", target_temperature=21))
+    await ctl.run_once()
+    call = ctl.echonet_client.set_aircon_state.call_args
+    assert call is None or call.kwargs.get("mode") != "heat"
+
+
+async def test_hot_comment_wins_over_cold_words_in_the_same_comment():
+    ctl = run_with(winter(temp=21.0, mode="cool", target=26), decision(mode="keep"))
+    await ctl.run_once(force=True, user_feedback={"comment": "外は寒いけど部屋は暑い"})
+    call = ctl.echonet_client.set_aircon_state.call_args
+    assert call is None or call.kwargs.get("mode") != "heat"
+
+
+async def test_a_kept_purifier_does_not_turn_the_held_heat_into_a_mixed_message():
+    answer = decision(power="on", mode="heat", target_temperature=21, air_purifier_airflow="keep")
+    answer.user_message_ja = "暖房21℃で起動します"
+    ctl = run_with(stopped_fan(), answer)
+    _, result = await ctl.run_once()
+    assert result.user_message_ja == "部屋が十分暖かいため、暖房は入れません"
+
+
+async def test_hot_feedback_gets_its_own_message():
+    ctl = run_with(stopped_fan(21.0), decision(power="on", mode="heat", target_temperature=21))
+    _, result = await ctl.run_once(force=True, user_feedback={"feeling": "hot"})
+    assert result.user_message_ja == "暑いとのことなので、暖房は入れません"
+    assert "暑いとの申告があるため" in result.reasoning
+
+
+async def test_stopping_a_heating_unit_sends_no_mode():
+    ctl = run_with(winter(temp=24.0, mode="heat", target=22), decision(power="off", mode="heat"))
+    await ctl.run_once()
+    kwargs = ctl.echonet_client.set_aircon_state.call_args.kwargs
+    assert kwargs["power"] == "off" and kwargs.get("mode") is None

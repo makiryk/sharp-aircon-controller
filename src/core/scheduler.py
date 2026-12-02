@@ -192,7 +192,7 @@ class AutoAirconController:
         """A stopped unit that is not being started gets no settings (spec 4.3): they change nothing the
         family feels and were rewritten every cycle. A "no change" answer's filled-in fields are cleared
         without a note."""
-        if snapshot.aircon.is_on or decision.commands.power == "on":
+        if snapshot.aircon.is_on or (decision.should_change and decision.commands.power == "on"):
             return
         fields = ("power", "mode", "target_temperature", "air_volume", "air_direction", "plasmacluster")
         if decision.should_change:
@@ -653,26 +653,36 @@ class AutoAirconController:
                     else user_feedback.model_dump() if user_feedback is not None else {})
         feeling, comment = feedback.get("feeling"), feedback.get("comment") or ""
         explicit = feeling not in (None, "clear")
-        feels_cold = feeling == "cold" or (not explicit and ("寒い" in comment or "cold" in comment.lower()))
-        feels_warm = feeling in ("hot", "humid") or (not explicit and any(w in comment for w in ("暑", "蒸し")))
+        lowered = comment.lower()
+        feels_warm = feeling in ("hot", "humid") or (not explicit and (
+            any(w in comment for w in ("暑い", "蒸し暑")) or any(w in lowered for w in ("hot", "humid"))))
+        feels_cold = not feels_warm and (
+            feeling == "cold" or (not explicit and ("寒い" in comment or "cold" in lowered)))
+        coolest = coolest_occupied_temp(snapshot)
+        warm_room = coolest is not None and coolest >= settings.winter_heat_below_temp
         t = snapshot.human_zone_temp
-        room_cold = math.isfinite(t) and 0 < t < settings.winter_heat_below_temp and not feels_warm
+        # The warm-room rule and the switch back to heating read the room the same way, so they never
+        # disagree (a ceiling-skewed human_zone_temp could call a warm room cold).
+        room_cold = math.isfinite(t) and 0 < t < settings.winter_heat_below_temp and not (feels_warm or warm_room)
+        if command.power == "off":
+            command.mode = None  # a mode sent with "off" only rewrites the unit's remembered mode
         # Starting (or switching to) heating in a room that is already warm is never wanted: the first
         # stage tended to "get ahead of the evening chill" at 24-25 degrees (spec 4.3). Applies to forced
         # tuning too; a person who wants heat says so ("寒い") or uses the direct control.
         heat_after = command.mode == "heat" or (command.mode is None and aircon.operation_mode == "heat")
         starts_heat = heat_after and command.power != "off" and (
             (not aircon.is_on and command.power == "on") or (aircon.is_on and command.mode == "heat"))
-        coolest = coolest_occupied_temp(snapshot)
-        warm_room = coolest is not None and coolest >= settings.winter_heat_below_temp
         if starts_heat and (feels_warm or (warm_room and not feels_cold)):
             command.power = command.mode = command.target_temperature = None
             command.air_volume = command.air_direction = None
+            if not aircon.is_on:
+                command.plasmacluster = None
             if decision.should_change:
-                reason = "暑いとの申告" if feels_warm else f"居住域が{coolest:.1f}℃と暖かい"
+                reason = "暑いとの申告がある" if feels_warm else f"居住域が{coolest:.1f}℃と暖かい"
                 decision.reasoning += f"。{reason}ため、暖房は入れません"
-                message = "部屋が十分暖かいため、暖房は入れません"
-                others = any(v is not None for v in command.model_dump().values())
+                message = ("暑いとのことなので、暖房は入れません" if feels_warm
+                           else "部屋が十分暖かいため、暖房は入れません")
+                others = any(v not in (None, "keep") for v in command.model_dump().values())
                 decision.user_message_ja = (f"{decision.user_message_ja}（{message}）" if others else message)
         if (aircon.is_on and not aircon.stale and command.power != "off" and command.mode is None
                 and cooling_now and (feels_cold or room_cold)
