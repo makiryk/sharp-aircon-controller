@@ -289,3 +289,98 @@ async def test_settings_are_not_sent_to_a_stopped_unit():
     _, result = await ctl.run_once()
     ctl.echonet_client.set_aircon_state.assert_not_called()
     assert not result.should_change and "停止中のエアコンの設定は変えません" in result.reasoning
+
+
+# ---------------- cross-review (agy) follow-ups ----------------
+
+def add_sensor(s, temp, level):
+    from src.domain.climate import SensorMetric
+    from src.domain.climate import calculate_discomfort_index
+    s.sensors.append(SensorMetric(level, level, temp, 45, calculate_discomfort_index(temp, 45), 2, 2,
+                                  0.1 if level == "floor" else 2.4, level, False, False))
+    return s
+
+
+async def test_warm_room_rule_also_holds_for_forced_tuning():
+    ctl = run_with(stopped_fan(), decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once(force=True)
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+@pytest.mark.parametrize("temp", [21.0, 24.5])
+async def test_hot_feedback_never_starts_heating(temp):
+    ctl = run_with(stopped_fan(temp), decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once(force=True, user_feedback={"feeling": "hot"})
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+async def test_start_in_the_last_mode_heat_is_a_heat_start():
+    s = stopped_fan()
+    s.aircon.operation_mode = "heat"
+    ctl = run_with(s, decision(power="on", mode="keep", target_temperature=22))
+    await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+@pytest.mark.parametrize("temp,blocked", [(23.0, True), (22.9, False)])
+async def test_warm_room_boundary(temp, blocked):
+    ctl = run_with(stopped_fan(temp), decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.called is not blocked
+
+
+async def test_a_cold_floor_lets_heating_start():
+    s = add_sensor(stopped_fan(24.0), 20.5, "floor")  # e.g. a baby on the floor
+    ctl = run_with(s, decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["mode"] == "heat"
+
+
+async def test_only_ceiling_readings_never_prove_a_room_warm():
+    s = stopped_fan(26.0)
+    s.sensors[0].height_level = "ceiling"
+    ctl = run_with(s, decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["mode"] == "heat"
+
+
+async def test_heating_unit_in_a_warm_room_can_still_be_adjusted_or_stopped():
+    s = winter(temp=24.0, humidity=45, mode="heat", target=23)
+    ctl = run_with(s, decision(mode="heat", target_temperature=22))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["temp"] == 22
+    ctl = run_with(winter(temp=24.5, humidity=45, mode="fan", target=None), decision(power="off", mode="heat"))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["power"] == "off"
+
+
+async def test_a_stopped_unit_may_still_be_started_in_fan_mode():
+    ctl = run_with(stopped_fan(), decision(power="on", mode="fan"))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["power"] == "on"
+
+
+async def test_purifier_change_survives_while_the_stopped_aircon_gets_nothing():
+    ctl = run_with(stopped_fan(), decision(air_volume="low", air_purifier_airflow="high"))
+    await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    ctl.echonet_client.set_air_purifier_state.assert_called()
+
+
+async def test_a_no_change_answer_for_a_stopped_unit_gets_no_note():
+    answer = decision(power="keep", mode="keep", target_temperature=21, air_volume="keep", air_direction="keep")
+    answer.should_change = False
+    ctl = run_with(stopped_fan(), answer)
+    _, result = await ctl.run_once()
+    assert "停止中のエアコンの設定は変えません" not in result.reasoning
+    assert "暖房は入れません" not in result.reasoning
+
+
+async def test_a_held_start_leaves_no_settings_on_the_stopped_unit():
+    s = stopped_fan(21.0)
+    s.aircon.operation_mode = "heat"
+    ctl = run_with(s, decision(power="on", mode="heat", target_temperature=22, air_volume="low"))
+    from datetime import datetime, timezone
+    ctl.last_mode_change_times["127.0.0.1"] = datetime.now(timezone.utc)
+    await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
