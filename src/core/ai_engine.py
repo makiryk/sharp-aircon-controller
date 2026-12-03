@@ -54,8 +54,10 @@ location_name（現在地）、temperature（外気温）、humidity（外気湿
 SYSTEM_PROMPT += """
 季節（入力の season。cold は寒い季節、warm は暖かい季節。season_guideline も参照）:
 season が cold のときは冷房（cool）・除湿（dry）を選びません（システムが拒否します）。冷房・除湿・送風で運転中に居住域が冷えている、またはユーザーが寒いと感じているなら、運転モード安定維持の例外として暖房（heat）へ切り替えます。冬の暖房は20〜22℃を目安にし、過加熱と過乾燥を避けます。
+天井以外のセンサー（床付近を含む）がどれも{warm}℃以上あるときは、ユーザーが寒いと感じていない限り、暖房を入れません（停止中の機器を暖房で起動することも、ほかのモードから暖房へ切り替えることもしない）。「夕方以降の冷え込みや就寝に備えて」という先回りの暖房はしません。冷えてきたら次の周で判断します。
+aircon.is_on が false のときは停止中です（operation_mode は最後に使ったモードで、運転しているわけではありません）。停止中の機器は、起動するとき以外は設定を変えません。
 aircon.operation_mode が auto または other のときは、機器が冷暖房を自動で選ぶおまかせ運転です。季節に合わない運転が続くなど明確な理由がない限り、運転モードを変えません。
-"""
+""".format(warm=f"{settings.winter_heat_below_temp:g}")
 
 JST = timezone(timedelta(hours=9), name="JST")
 TIME_GUIDELINES = {

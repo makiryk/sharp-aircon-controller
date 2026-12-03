@@ -711,3 +711,14 @@ async def test_engine_never_calls_a_model_without_a_price(monkeypatch, tmp_path)
                                     budget=budget)
     assert (await with_known.review({})).status == "ok"
     assert calls == ["/v1beta/models/gemini-3.8-flash:generateContent"]
+
+
+async def test_heat_start_in_a_warm_room_is_not_sent_to_review(review_on):
+    """2026-11-30〜12-02: 17 of 25 paid reviews only rejected "start heating at 21" in a 24.5 degree room."""
+    s = winter(temp=24.5, humidity=45, mode="fan", target=21)
+    s.aircon.is_on = False
+    ctl = setup(s, decision(power="on", mode="heat", target_temperature=21, air_volume="low"))
+    await ctl.run_once(automatic=True)
+    ctl.review_engine.review.assert_not_awaited()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert records(review_on)[-1]["review"]["skip_reason"] == "no_need"

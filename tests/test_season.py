@@ -252,3 +252,196 @@ async def test_decision_log_failure_does_not_stop_control(monkeypatch, tmp_path)
     ctl = run_with(winter())
     _, result = await ctl.run_once()
     assert result.commands.mode == "heat"
+
+
+# ---------------- no heating in a warm room (2026-11-30〜12-02: "heat 21 to get ahead of the chill" at 24.5) ----------------
+
+def stopped_fan(temp=24.5):
+    s = winter(temp=temp, humidity=45, mode="fan", target=21)
+    s.aircon.is_on = False
+    return s
+
+
+async def test_winter_warm_room_is_not_started_in_heating():
+    ctl = run_with(stopped_fan(), decision(power="on", mode="heat", target_temperature=21, air_volume="low"))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert not result.should_change and "暖房は入れません" in result.user_message_ja
+
+
+async def test_winter_running_unit_in_a_warm_room_does_not_switch_to_heating():
+    s = winter(temp=24.0, humidity=45, mode="fan", target=None)
+    ctl = run_with(s, decision(mode="heat", target_temperature=21))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert not result.should_change
+
+
+@pytest.mark.parametrize("temp,feedback", [(21.0, None), (24.5, {"feeling": "cold"}), (24.5, {"comment": "寒い"})])
+async def test_winter_heating_still_starts_when_cold(temp, feedback):
+    ctl = run_with(stopped_fan(temp), decision(power="on", mode="heat", target_temperature=21, air_volume="low"))
+    await ctl.run_once(user_feedback=feedback)
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["mode"] == "heat"
+
+
+async def test_settings_are_not_sent_to_a_stopped_unit():
+    ctl = run_with(stopped_fan(), decision(air_volume="low", target_temperature=24))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert not result.should_change and "停止中のエアコンの設定は変えません" in result.reasoning
+
+
+# ---------------- cross-review (agy) follow-ups ----------------
+
+def add_sensor(s, temp, level):
+    from src.domain.climate import SensorMetric
+    from src.domain.climate import calculate_discomfort_index
+    s.sensors.append(SensorMetric(level, level, temp, 45, calculate_discomfort_index(temp, 45), 2, 2,
+                                  0.1 if level == "floor" else 2.4, level, False, False))
+    return s
+
+
+async def test_warm_room_rule_also_holds_for_forced_tuning():
+    ctl = run_with(stopped_fan(), decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once(force=True)
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+@pytest.mark.parametrize("temp", [21.0, 24.5])
+async def test_hot_feedback_never_starts_heating(temp):
+    ctl = run_with(stopped_fan(temp), decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once(force=True, user_feedback={"feeling": "hot"})
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+async def test_start_in_the_last_mode_heat_is_a_heat_start():
+    s = stopped_fan()
+    s.aircon.operation_mode = "heat"
+    ctl = run_with(s, decision(power="on", mode="keep", target_temperature=22))
+    await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+@pytest.mark.parametrize("temp,blocked", [(23.0, True), (22.9, False)])
+async def test_warm_room_boundary(temp, blocked):
+    ctl = run_with(stopped_fan(temp), decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.called is not blocked
+
+
+async def test_a_cold_floor_lets_heating_start():
+    s = add_sensor(stopped_fan(24.0), 20.5, "floor")  # e.g. a baby on the floor
+    ctl = run_with(s, decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["mode"] == "heat"
+
+
+async def test_only_ceiling_readings_never_prove_a_room_warm():
+    s = stopped_fan(26.0)
+    s.sensors[0].height_level = "ceiling"
+    ctl = run_with(s, decision(power="on", mode="heat", target_temperature=21))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["mode"] == "heat"
+
+
+async def test_heating_unit_in_a_warm_room_can_still_be_adjusted_or_stopped():
+    s = winter(temp=24.0, humidity=45, mode="heat", target=23)
+    ctl = run_with(s, decision(mode="heat", target_temperature=22))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["temp"] == 22
+    ctl = run_with(winter(temp=24.5, humidity=45, mode="fan", target=None), decision(power="off", mode="heat"))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["power"] == "off"
+
+
+async def test_a_stopped_unit_may_still_be_started_in_fan_mode():
+    ctl = run_with(stopped_fan(), decision(power="on", mode="fan"))
+    await ctl.run_once()
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["power"] == "on"
+
+
+async def test_purifier_change_survives_while_the_stopped_aircon_gets_nothing():
+    ctl = run_with(stopped_fan(), decision(air_volume="low", air_purifier_airflow="high"))
+    await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    ctl.echonet_client.set_air_purifier_state.assert_called()
+
+
+async def test_a_no_change_answer_for_a_stopped_unit_gets_no_note():
+    answer = decision(power="keep", mode="keep", target_temperature=21, air_volume="keep", air_direction="keep")
+    answer.should_change = False
+    ctl = run_with(stopped_fan(), answer)
+    _, result = await ctl.run_once()
+    assert "停止中のエアコンの設定は変えません" not in result.reasoning
+    assert "暖房は入れません" not in result.reasoning
+
+
+async def test_a_held_start_leaves_no_settings_on_the_stopped_unit():
+    s = stopped_fan(21.0)
+    s.aircon.operation_mode = "heat"
+    ctl = run_with(s, decision(power="on", mode="heat", target_temperature=22, air_volume="low"))
+    ctl.last_mode_change_times["127.0.0.1"] = datetime.now(timezone.utc)
+    await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+
+
+# ---------------- second review follow-ups ----------------
+
+async def test_warm_room_and_switch_back_to_heat_read_the_room_alike():
+    s = winter(temp=24.0, mode="cool", target=26)
+    s.human_zone_temp = 22.0  # e.g. a ceiling reading pulled the zone average down
+    ctl = run_with(s, decision(mode="heat", target_temperature=21))
+    await ctl.run_once()
+    call = ctl.echonet_client.set_aircon_state.call_args
+    assert call is None or call.kwargs.get("mode") != "heat"
+
+
+async def test_hot_comment_wins_over_cold_words_in_the_same_comment():
+    ctl = run_with(winter(temp=21.0, mode="cool", target=26), decision(mode="keep"))
+    await ctl.run_once(force=True, user_feedback={"comment": "外は寒いけど部屋は暑い"})
+    call = ctl.echonet_client.set_aircon_state.call_args
+    assert call is None or call.kwargs.get("mode") != "heat"
+
+
+async def test_a_kept_purifier_does_not_turn_the_held_heat_into_a_mixed_message():
+    answer = decision(power="on", mode="heat", target_temperature=21, air_purifier_airflow="keep")
+    answer.user_message_ja = "暖房21℃で起動します"
+    ctl = run_with(stopped_fan(), answer)
+    _, result = await ctl.run_once()
+    assert result.user_message_ja == "部屋が十分暖かいため、暖房は入れません"
+
+
+async def test_hot_feedback_gets_its_own_message():
+    ctl = run_with(stopped_fan(21.0), decision(power="on", mode="heat", target_temperature=21))
+    _, result = await ctl.run_once(force=True, user_feedback={"feeling": "hot"})
+    assert result.user_message_ja == "暑いとのことなので、暖房は入れません"
+    assert "暑いとの申告があるため" in result.reasoning
+
+
+@pytest.mark.parametrize("mode", ["heat", "fan", "cool"])
+async def test_power_off_sends_nothing_but_off(mode):
+    s = winter(temp=24.0, mode=mode, target=26)
+    ctl = run_with(s, decision(power="off", mode="heat", target_temperature=21, air_volume="low", air_direction="lower"))
+    await ctl.run_once()
+    kwargs = ctl.echonet_client.set_aircon_state.call_args.kwargs
+    assert kwargs["power"] == "off"
+    assert all(kwargs.get(k) is None for k in ("mode", "temp", "volume", "direction"))
+
+
+async def test_power_off_in_the_mode_buffer_sends_no_lone_settings():
+    s = winter(temp=24.0, mode="cool", target=26)
+    ctl = run_with(s, decision(power="off", mode="heat", target_temperature=21, air_volume="low"))
+    ctl.last_mode_change_times["127.0.0.1"] = datetime.now(timezone.utc) - timedelta(minutes=50)
+    await ctl.run_once()
+    call = ctl.echonet_client.set_aircon_state.call_args
+    assert call is None or all(call.kwargs.get(k) is None for k in ("temp", "volume", "direction"))
+
+
+async def test_plasmacluster_is_not_sent_to_a_stopped_unit():
+    ctl = run_with(stopped_fan(), decision(power="on", mode="heat", target_temperature=21, plasmacluster="on"))
+    _, result = await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
+    assert result.user_message_ja == "部屋が十分暖かいため、暖房は入れません"
+    ctl = run_with(stopped_fan(), decision(plasmacluster="on"))
+    await ctl.run_once()
+    ctl.echonet_client.set_aircon_state.assert_not_called()
