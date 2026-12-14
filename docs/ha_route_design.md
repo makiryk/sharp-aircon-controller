@@ -11,47 +11,52 @@ VM は自宅 LAN（192.168.0.0/16）に届かないので、エアコンと空�
 
 ```
                          Tailscale（tailnet）
-  ┌──────────── OCI VM ────────────┐          ┌──────────── 自宅 ─────────────────────┐
-  │ sharp-aircon-controller         │  REST    │ HA（Pi、100.64.0.10:80）            │
-  │  HomeAssistantClient ───────────┼─────────▶│  climate / fan / switch / sensor       │
-  │                                 │ (トークン)│        │ ECHONET Lite（LAN）           │
-  │  GET /api/summary ◀─────────────┼──────────┤  RESTful センサー（5分ごと）           │
-  └─────────────────────────────────┘          │        ▼                               │
-                                               │  エアコン2台・空気清浄機               │
-                                               │  MCP Server ──▶ Claude（Code・claude.ai）│
-                                               └────────────────────────────────────────┘
+  ┌──────────── OCI VM ─────────────┐          ┌──────────── 自宅 ─────────────────────────┐
+  │ sharp-aircon-controller          │  REST    │ HA（Pi、100.64.0.10:80）                │
+  │  HomeAssistantClient ────────────┼─────────▶│  climate / fan / switch / sensor           │
+  │                                  │(トークン)│        │ ECHONET Lite（LAN）               │
+  │  要約の待受 :8001（読み取りだけ）◀┼──────────┤  RESTful センサー（5分ごと）               │
+  │  UI と操作の待受 :8000           │          │        ▼                                   │
+  └──────────────────────────────────┘          │  エアコン2台・空気清浄機                   │
+                                                │  MCP Server ──▶ Claude（Code・claude.ai）  │
+                                                └────────────────────────────────────────────┘
 ```
 
 | 向き | 用途 | 認証 |
 |---|---|---|
-| VM → HA | 機器の状態の読み取り、操作（サービスの呼び出し） | HA の VM 用ユーザーの長期アクセストークン |
-| HA → VM | VM の状況の読み取り（`GET /api/summary`） | なし（tailnet の中だけで届く。4章の ACL） |
+| VM → HA の 80 番 | 機器の状態の読み取り、操作（サービスの呼び出し） | HA の VM 用ユーザーの長期アクセストークン |
+| HA → VM の 8001 番 | VM の状況の読み取り（`GET /api/summary` だけ） | なし。待受を分け、ACL で HA からだけ届くようにする（4章） |
+| 人の端末 → VM の 22・8000 番 | SSH、UI と操作 | 今までどおり（tailnet の人の端末からだけ） |
 | Claude → HA | 状況と機器の状態の読み取り | ha-pi-mcp の OAuth と MFA（変更なし） |
 
 切り替えは `.env` の `DEVICE_BACKEND`（`echonet`／`homeassistant`、既定は `echonet`）で行う。手元の PC で動かすときは今までどおり ECHONET Lite を直接使う。
 
+この経路では HA の API と ECHONET Lite で性質が違う（止まっているときのモードが見えない、複数の項目を1回で書けない、状態の時刻が HA の報告の時刻）ので、アダプターだけでなく、集約・判断・書き込みのコードも 3.6 の範囲で直す。
+
 ## 2. VM 用の HA ユーザーとトークン
 | 項目 | 決定 | 理由 |
 |---|---|---|
-| ユーザー | `<AIRCON_VM_USER>`。管理者にしない | 2.3 のとおり、管理者でなくてもサービスの呼び出しと状態の読み取りはできる。管理者にすると設定の変更やイベントの発行までできてしまう |
+| ユーザー | `<AIRCON_VM_USER>`。管理者にしない | 管理者でなくても、サービスの呼び出しと状態の読み取りはできる（2.1）。管理者にすると、状態の書き込み・イベントの発行・設定の変更までできてしまう |
 | 「ローカルネットワークからのみ」 | オフ | VM の要求は Tailscale のアドレス（100.64.0.0/10）から来るが、HA はこれをローカルとみなさない（ha-pi-mcp 設計 3.6）。オンだと要求が拒まれる |
-| パスワード | パスワードマネージャーで作る20文字以上の乱数。MFA を付ける | トークンの発行のときに1回ログインするだけ。外からのログインの流れ（ha-pi-mcp 設計 2.1）で試されうるので、ほかの外向きユーザーと同じ守りにする |
+| パスワード | パスワードマネージャーで作る20文字以上の乱数。MFA を付ける | トークンの発行のときに1回ログインするだけ。外からのログインの流れ（ha-pi-mcp 設計 2.1）で試されうるので、ほかの外向きのユーザーと同じ守りにする |
 | トークン | 長期アクセストークン1本。名前は `oci-aircon` | 発行はユーザーが HA のプロフィール画面で行い、ローカルの `.env` の `HA_TOKEN` に貼る。AI は値を見ない。VM へは `.env` ごと読まずに送る |
 | 置き場所 | VM の `.env`（`HA_URL=http://100.64.0.10`、`HA_TOKEN`） | SwitchBot や Gemini のキーと同じ扱い |
 | 失効 | HA のユーザー画面でトークンを消すか、ユーザーを無効にする | 無効にすると、そのユーザーのトークンはすべて拒まれる（ha-pi-mcp 設計 3.4 で確認済みの挙動） |
 
 ### 2.1 トークンで何ができるか（漏れたときの範囲）
-- HA の REST API は、管理者でないユーザーにもサービスの呼び出しを許し、ユーザーやエンティティごとの制限が無い（`homeassistant/components/api/__init__.py` の `APIDomainServicesView.post` に権限の確認が無い。2026-12-14 にソースで確認）。つまり、漏れたトークンで家の HA の機器はすべて操作できる。
-- 状態の書き込み（`POST /api/states`）とイベントの発行（`POST /api/events`）は管理者だけ（同じファイルで確認）。設定の変更もできない。
-- トークンが使えるのは、HA に届く経路からだけ。インターネットからは ha-pi-mcp のトンネルとエッジの WAF が `/api/mcp` などの許可パス以外を塞いでいる（ha-pi-mcp 設計 2.1・2.2）ので、`/api/services` には届かない。届くのは LAN と tailnet から。
-- このため、VM が乗っ取られたときの範囲は「HA の機器の操作」になる。IPsec の案（LAN 全体に届く）より狭い。さらに4章の ACL で、VM から届く先を HA の 80 番だけにする。
+- REST API の入口（`homeassistant/components/api/__init__.py`）は、管理者でないユーザーのサービスの呼び出しに権限の確認をしていない。状態の書き込み（`POST /api/states`）とイベントの発行（`POST /api/events`）は管理者を求める（2026-12-14 にソースで確認）。サービスごとに別の確認があるかは、そのサービスの実装による。設計では「HA の機器の操作は、ほぼすべてできる」とみなす。
+- インターネットからは、ha-pi-mcp のトンネルとエッジの WAF が許可パス（`/api/mcp`、`/api/mcp/assist`、OAuth の経路）以外を塞いでいる（ha-pi-mcp 設計 2.1・2.2）。`/api/services` には届かない。
+- ただし、許可パスの `/api/mcp`・`/api/mcp/assist` が、OAuth で得たトークンと同じように長期アクセストークンも受け付けるなら、漏れたトークンでインターネットから MCP のツールを呼べる【未検証の仮説】。管理者でないユーザーでどのツールセットが使えるか（ha-pi-mcp 設計 2.1 の注記では、`/api/mcp/<ツールセット ID>` は assist 以外を管理者に限る）とあわせて、工程 11 で確かめる（9章）。使えた場合の対策は G2' で次から選ぶ。
+  - 案 a: 受け入れる。Assist に公開したエンティティの範囲に限られ、ha-pi-mcp の `<MCP_USER>` と同じ範囲になる
+  - 案 b: HA のエッジで、`/api/mcp` への要求のうち、長期トークンのもの（OAuth の更新トークンを持たないもの）を区別できるかを調べ、できなければ案 a
+- このため、VM が乗っ取られたときと、トークンが漏れたときの範囲は「HA で操作できる家の機器」。IPsec の案（LAN 全体に届く）より狭い。4章の ACL で、VM から届く先は HA の 80 番だけにする。
 
 ### 2.2 気づき方
-- HA の操作の記録（ログブック）に、VM の操作は `<AIRCON_VM_USER>` の名前で残る。
-- VM の判断の記録（`data/decisions.jsonl`）と突き合わせれば、VM が出していない操作が `<AIRCON_VM_USER>` の名前で起きたことに気づける。自動の照合は作らない（範囲外）。
+- VM の操作は HA の状態の変化として残り、その変化の `context.user_id` は `<AIRCON_VM_USER>` になる見込み【未検証の仮説】。ログブックへの表示のされ方は工程 14 で確かめる。
+- VM の判断の記録（`data/decisions.jsonl`）と突き合わせれば、VM が出していない操作が `<AIRCON_VM_USER>` の名前で起きたことに気づける。ただし VM が乗っ取られれば、VM の中の記録も信用できない。自動の照合は作らない（範囲外）。
 
-## 3. HA アダプター（`src/adapters/homeassistant/client.py`）
-`EchonetClient` と同じメソッド（`get_aircon_state`、`set_aircon_state`、`get_air_purifier_state`、`set_air_purifier_state`）を持つ `HomeAssistantClient` を作る。集約・判断・安全装置のコードは変えない。
+## 3. HA アダプターと、それに合わせる変更
+`EchonetClient` と同じメソッド（`get_aircon_state`、`set_aircon_state`、`get_air_purifier_state`、`set_air_purifier_state`）を持つ `HomeAssistantClient`（`src/adapters/homeassistant/client.py`）を作る。
 
 ### 3.1 機器とエンティティの対応
 レイアウトの機器（`DeviceItem`）に `ha_entities` を足す（任意。`DEVICE_BACKEND=homeassistant` のときは、エアコンと空気清浄機に必須）。エンティティ ID は名前の決まりから推さず、設定に明示する。本番のレイアウト（`deploy/secrets/layout.json`）の例:
@@ -70,122 +75,172 @@ VM は自宅 LAN（192.168.0.0/16）に届かないので、エアコンと空�
                  "illuminance": "binary_sensor.living_air_purifier_illuminance"}}
 ```
 
-既存のメソッドは機器を IP で受け取るので、アダプターはレイアウトから IP → `ha_entities` の表を作って引く（呼び出し側を変えないため）。表に無い IP は `ValueError`。
+- 既存のメソッドは機器を IP で受け取るので、アダプターはレイアウトから IP → `ha_entities` の表を作って引く（呼び出し側を変えないため）。
+- 表を作るときに確かめること（違反があれば起動を止める。レイアウトの保存のときは保存を拒む）: `DEVICE_BACKEND=homeassistant` ではエアコンと空気清浄機の `ip_address` が必須で重ならない、`climate`・`fan` のエンティティが機器どうしで重ならない。設定の既定 IP（`SHARP_AIRCON_IP` など）への後戻りはしない（表に無い IP は `ValueError`）。
+- レイアウトを保存したら表を作り直す。
+- 戻り値の `ip_address` には、要求された IP を入れる。
+- 同じエンティティ ID が別の機器に付け直されたことは、この表では見分けられない。HA のエンティティの名前を変えるときは、このレイアウトも同時に直す（ha-pi-mcp 側の運用の決まりにする。8章）。
 
-### 3.2 読み取り（エアコン）
-`GET /api/states/<entity_id>` で読む。
+### 3.2 必須のエンティティと補助のエンティティ
+- 必須は `climate`（エアコン）と `fan`（空気清浄機）だけ。これが読めなければ、その機器の読み取りは失敗（例外）にする。
+- ほかの補助のエンティティ（外気温、プラズマクラスター、空清のセンサー類）が読めない（404、`unavailable`、`unknown`、数値でない、3.3 の鮮度切れ）ときは、その値だけを None にして警告をログに出す。補助のエンティティの障害で、機器全体を stale にしない（stale になると停止もできなくなるため）。
+
+### 3.3 鮮度
+- 状態の JSON の `last_reported` を使う（HA 2024.3 で追加。状態が変わらなくても、統合が値を報告するたびに更新される）。`last_reported` が無い HA では、`DEVICE_BACKEND=homeassistant` を使わない（起動時に確かめて止める）。`last_updated` は状態が変わらないと進まないので、代わりにしない。
+- 必須のエンティティの `last_reported` が 15 分（集約の `MAX_AGE`）以上前、または 60 秒より先の時刻なら、読み取りの失敗。補助のエンティティは同じ条件で None。
+- 状態クラス（`AirconState`・`AirPurifierState`）に `timestamp`（測定の時刻）を足し、アダプターは必須のエンティティの `last_reported` を入れる。集約は今もこの名前の属性を読んで鮮度を判定しキャッシュの起点にしているので、14 分前の値が取得の時刻から更に 15 分残ることがなくなる。ECHONET Lite のアダプターは取得の時刻を入れる。
+- HA の統合が、機器と通信できないときに前の値を報告し直して `last_reported` を進めるかは分からない【未検証の仮説】。工程 14 で、HA を動かしたまま機器だけを切って確かめる（9章）。進めてしまうなら、統合の通信の失敗を表すもの（`unavailable` になるまでの時間など）を調べ、この節をやり直す。
+
+### 3.4 エアコンの読み取り
+`GET /api/states/<entity_id>` で読む。タイムアウトは 5 秒。401 は「トークンが無効」と分かる文言でログに出す（直すのは人）。
 
 | `AirconState` | HA | 変換 |
 |---|---|---|
-| `is_on` | climate の state | `off` 以外なら True |
-| `operation_mode` | climate の state | `auto`・`cool`・`heat`・`dry` はそのまま、`fan_only` → `fan`。`off` のときは `other`（HA は止まっているときのモードを出さないため） |
+| `is_on` | climate の state | `off` なら False、`auto`・`cool`・`heat`・`dry`・`fan_only` なら True、ほか（`unavailable`・`unknown`）は読み取りの失敗 |
+| `operation_mode` | climate の state | 運転中は `auto`・`cool`・`heat`・`dry` をそのまま、`fan_only` → `fan`。停止中は 3.5 の「最後のモード」 |
+| `mode_known` | — | 新しい項目。停止中で最後のモードが分からないときだけ False（3.5） |
 | `target_temperature` | 属性 `temperature` | そのまま（自動運転で null なら None）。0〜50 の外なら None |
-| `air_volume` | 属性 `fan_mode` | `auto` → `auto`、`level_1` → `silent`、`level_2` → `low`、`level_3`・`level_4` → `med`、`level_5`〜`level_8` → `high`（今の `VOLUME_LEVELS` と同じ） |
+| `air_volume` | 属性 `fan_mode` | `auto` → `auto`、`level_1` → `silent`、`level_2` → `low`、`level_3`・`level_4` → `med`、`level_5`〜`level_8` → `high`（今の `VOLUME_LEVELS` と同じ）。ほかは `auto` |
 | `air_direction` | — | 常に None（SHARP の機種は上下風向 A4 を返さず、HA にも無い。今の実機の値と同じ） |
 | `internal_temperature` | 属性 `current_temperature` | 数値でなければ読み取りの失敗 |
-| `outdoor_temperature` | `outdoor_temperature` のセンサー | `unknown`・`unavailable`・数値でない値は None |
-| `plasmacluster` | `plasmacluster` のスイッチ | `on` → True、`off` → False、ほかは None |
+| `outdoor_temperature` | 補助 `outdoor_temperature` | 3.2 のとおり None になりうる |
+| `plasmacluster` | 補助 `plasmacluster` | `on` → True、`off` → False、ほかは None |
+| `timestamp` | `last_reported` | 3.3 |
 
-読み取りの失敗（例外にして、集約の stale の仕組みに任せる）:
-- climate が `unavailable`・`unknown`、HTTP が 200 以外、接続の失敗、5秒のタイムアウト。
-- 鮮度: climate の `last_reported`（無ければ `last_updated`）が 15 分（集約の `MAX_AGE`）より古い。HA が機器から読めなくなっても state をしばらく保つ場合に、古い値を今の値として使わないため。
-- 401 は「トークンが無効」と分かる文言でログに残す（直すのは人）。
+### 3.5 停止中のモード（冬の季節ガードを保つ）
+ECHONET Lite では停止中も最後のモード（B0）が読めた。冬の季節ガード（`scheduler.py` の、停止前のモードが冷房・除湿ならモード指定なしの起動を拒む規則）と、暖かい部屋で暖房を入れない規則は、これに頼っている。HA は停止中のモードを出さないので、次のようにする。
 
-### 3.3 書き込み（エアコン）
-`POST /api/services/<domain>/<service>` を、次の順に呼ぶ。どれかが 200 以外なら、そこで止めて False を返す（後の呼び出しはしない）。
+- アダプターは、運転中に読んだモードを機器ごとに覚え、`data/ha_last_modes.json` に書く（変わったときだけ。VM の再起動でも失わないため）。停止中は、覚えたモードを `operation_mode` に入れる。
+- 覚えたモードが無い（VM で初めて動かしたときに停止していた）ときは、`operation_mode="other"`・`mode_known=False` にする。
+- 起動の書き込みは、HA の `climate.turn_on`（どのモードで起動するかを HA と機器に任せる）を使わない。必ず `climate.set_hvac_mode` でモードを指定する。モードの指定が無い起動（`power="on"` だけ）は、覚えたモードがあればそのモードを指定して起動する（季節ガードは、そのモードを前提に判定済み）。覚えたモードが無ければ `ValueError`（「停止前のモードが分からないため、モードを指定して起動してください」）にする。
+- `mode_known=False` のときの判断側の扱い（3.6 で直す）: AI への入力では `operation_mode` を `unknown` として渡し、プロンプトに「停止前のモードが分からない。起動するときは必ずモードを指定する」と足す。季節ガードでは「冷房・除湿かもしれない」とみなし、寒い季節のモード指定なしの起動を拒む。安全装置の温度範囲は、指定されたモードで決める（指定が無ければ温度を変えない）。
+
+### 3.6 エアコンの書き込みと、部分成功の扱い
+送る前に引数をすべて検証し（値の範囲、エンティティの有無）、1つでも不正なら何も送らずに `ValueError` にする。そのあと次の順に `POST /api/services/<domain>/<service>` を呼ぶ。
 
 | 引数 | サービス | 値 |
 |---|---|---|
-| `power="off"` | `climate.turn_off` | ほかの引数があっても、止めるときは止めるだけにする（今の scheduler の「止めるときは off だけを送る」と同じ） |
-| `mode`（`power` が `off` でない） | `climate.set_hvac_mode` | `fan` → `fan_only`、ほかはそのまま。`other` は `ValueError` |
-| `power="on"` で `mode` なし | `climate.turn_on` | — |
+| `power="off"` | `climate.turn_off` | `mode`・`temp`・`volume`・`direction` があれば、送らずに捨てたことを結果に入れる（今の scheduler も off と一緒に送らない）。`plasmacluster` は送る（今の scheduler は停止と一緒に送るため） |
+| `mode`、または `power="on"` | `climate.set_hvac_mode` | 3.5。`fan` → `fan_only`。`other` は `ValueError` |
 | `temp` | `climate.set_temperature` | 0〜50 の整数だけ（今と同じ検証） |
 | `volume` | `climate.set_fan_mode` | `auto` → `auto`、`silent` → `level_1`、`low` → `level_2`、`med` → `level_3`、`high` → `level_5`（今の書き込みの代表値と同じ） |
-| `direction` | — | 書かずに、警告をログに残す（読めない値は確かめられないため。判断側は `air_direction` が None の機種に風向を出さないので、通常は来ない） |
-| `plasmacluster` | `switch.turn_on`／`switch.turn_off` | `plasmacluster` のエンティティが設定に無ければ `ValueError` |
+| `direction` | — | 書かずに、捨てたことを結果に入れる（判断側は `air_direction` が None の機種に風向を出さないので、通常は来ない） |
+| `plasmacluster` | `switch.turn_on`／`switch.turn_off` | 補助のエンティティが無ければ、送らずに捨てたことを結果に入れる |
 
-- 書き込みは再試行しない（接続の失敗だけ1回やり直す）。どの呼び出しも同じ値を何度送っても結果が変わらない操作だが、二重に送った記録を残さないため。
-- HA のサービスが成功しても、機器の状態が HA に反映されるまで遅れることがある【未検証の仮説】。今の scheduler は次の周期（10分）で読み直すので、書き込みの直後に読み直して確かめることはしない。
+結果は bool でなく、次の `WriteResult` で返す（`EchonetClient` も同じ形に合わせる。ECHONET Lite は1回の要求で全部を書くので、全部成功か全部失敗のどちらか）。
 
-### 3.4 空気清浄機
+| 項目 | 中身 |
+|---|---|
+| `applied` | HTTP 200 が返った項目 |
+| `failed` | 200 以外が返った項目（接続する前の失敗を含む） |
+| `unknown` | タイムアウトなど、届いたか分からない項目。これ以降の項目は送らない |
+| `dropped` | 送らずに捨てた項目と理由 |
+| `confirmed` | 3.7 の読み戻しで、機器の状態が要求どおりになったか（True／False／None＝確かめていない） |
+
+- 1つが失敗したら、そこで止める（後の項目は送らない）。再試行は、接続する前の失敗だけ1回。
+- scheduler は、`applied` か `unknown` に1つでも項目があれば「機器に何かが届いた」とみなし、変更の時刻・モード変更の時刻（チャタリング防止と安定のための待ち）を記録し、状態のキャッシュを捨てて次の読み取りを新しくする。判断の記録の `written` は `true`／`false`／`"partial"`／`"unknown"` にし、`failed`・`unknown`・`dropped` も残す。
+- エアコンの書き込みが通った後に空気清浄機の書き込みが例外で終わった場合も、エアコンの結果を記録に残す（今は例外で記録が抜ける。変更前からある問題を、この機会に直す）。
+- 手動の操作（Web・MCP・CLI）の応答は、`dropped` と `failed` を利用者に見せる（今は無視した引数も反映済みとして返しうる）。
+
+### 3.7 書き込みの読み戻し
+- 起動・停止・モードの変更を送ったときは、送った後に 5 秒おきに最大 30 秒、必須のエンティティを読み、state が要求どおりになったかで `confirmed` を決める。30 秒たっても変わらなければ `confirmed=False` として警告を出し、判断の記録に残す（次の周期の判断は、読み直した実際の状態から行う）。
+- 温度・風量・プラズマクラスターだけの変更は読み戻さない（`confirmed=None`）。次の周期（10 分）で読み直す。
+- HTTP 200 は「HA が受け付けた」ことで、機器に届いたことまでは意味しない。
+
+### 3.8 空気清浄機
 | 項目 | HA | 変換 |
 |---|---|---|
-| `is_on` | fan の state | `on` → True |
-| `air_volume` | fan の `preset_mode`・`percentage` | preset が `auto` なら `auto`。そのほかは percentage ÷ 12.5 を段階（1〜8）にし、1〜2 → `low`、3〜4 → `med`、5〜8 → `high` |
-| `temperature`・`humidity`・`pm25` | 各センサー | 数値でなければ None。湿度は 0〜100 の外なら None |
-| `air_quality` | `air_pollution` の binary_sensor | `on` → `dirty`、ほかは `clean` |
-| `illuminance` | `illuminance` の binary_sensor | `on` → `bright`、`off` → `dark`、ほかは None |
+| `is_on` | fan の state | `on` → True、`off` → False、ほか（`unavailable`・`unknown`）は読み取りの失敗 |
+| `air_volume` | fan の `preset_mode`・`percentage` | preset が `auto` なら `auto`。ほかは percentage ÷ 12.5 を四捨五入して段階（1〜8）にし、1 → `silent`、2 → `low`、3・4 → `med`、5〜8 → `high`（今の `VOLUME_LEVELS` と同じ）。percentage が null・0・範囲外なら `auto` |
+| `temperature`・`humidity`・`pm25` | 補助の各センサー | 数値でなければ None。湿度は 0〜100 の外なら None |
+| `air_quality` | 補助 `air_pollution` | `on` → `dirty`、`off` → `clean`、ほかは None（新しく None を許す。判断側は None を「分からない」として扱う） |
+| `illuminance` | 補助 `illuminance` | `on` → `bright`、`off` → `dark`、ほかは None |
 | `humidifying` | — | 常に None（HA の統合が SHARP 独自の F3 を出さない） |
+| `timestamp` | fan の `last_reported` | 3.3 |
 
-書き込み: `volume="auto"` → `fan.set_preset_mode`（`auto`）、`low`／`med`／`high` → `fan.set_percentage`（25／37.5／62.5。段階 2・3・5）。`humidification` と `mode`（SHARP 独自の F3）は HA 経由では使えないので `ValueError`（「HA 経由では加湿とモードの切り替えはできません」）。自動制御はこの2つを出さない（出すのは手動の CLI・MCP・Web だけ）ので、自動運転には影響しない。
+書き込み:
+- `volume="auto"`: 運転中なら `fan.set_preset_mode`（`auto`）、停止中なら `fan.turn_on`（`preset_mode: auto`）。
+- `low`／`med`／`high`: 運転中なら `fan.set_percentage`、停止中なら `fan.turn_on`（`percentage`）。値は段階 2・3・5 の 25・37.5・62.5。小数を受け付けるか、読み戻した percentage が同じ段階になるかは工程 12 の実機の確認に入れる（9章）。
+- `silent` は書き込みの値に無い（今と同じ）。
+- `humidification` と `mode`（SHARP 独自の F3）は HA 経由では使えないので `ValueError`（「HA 経由では加湿とモードの切り替えはできません」）。自動制御はこの2つを出さない（出すのは手動の CLI・MCP・Web だけ）ので、自動運転には影響しない。
 
-### 3.5 そのほか
+### 3.9 停止の手段
+- 状態が stale のとき、今は手動の操作をすべて拒む（`interface_service.py`）。HA 経由では依存先が増えるので、手動の操作のうち「停止だけ」（`power="off"` のみの要求）は stale でも送る。停止は季節や温度によらず安全側の操作であるため。
+- HA か Tailscale が止まって VM から操作できないときは、HA の画面（LAN か、Tailscale の人の端末から）か、エアコンのリモコンで止める。VM の自動制御を止めるには、VM の UI か `POST /api/ai/control` で自動制御をオフにする。手順書（`docs/cloud_deployment_guide.md`）の運用の表に書く。
+
+### 3.10 そのほか
 - `discover_devices` は HA 経由では使わない（`NotImplementedError`）。機器の発見は HA が行う。
-- 起動時に、設定にあるエンティティがすべて HA にあるかを1回確かめ、無いものを警告に出す（起動は止めない。無い機器は読み取りの失敗として stale になる）。
-- HTTP は標準ライブラリか、既に依存にある `httpx` を使う。新しい依存は足さない。
+- 起動時に、設定にあるエンティティがすべて HA にあるかを1回確かめ、無いものを警告に出す（必須のエンティティが無いときも起動は止めない。その機器は読み取りの失敗として stale になる）。
+- HTTP は既に依存にある `httpx` を使う。新しい依存は足さない。
 - モックモードは今のまま（`EchonetClient(mock_mode=True)`）。
 
 ## 4. Tailscale ACL
-今の tailnet のポリシーは既定の「全許可」（2026-12-14、手元の端末に配られたパケットフィルタで確認）。このままだと VM から tailnet のすべての機器（この PC を含む）に届く。VM にタグを付け、VM から出られる先を HA の 80 番だけにする。
+今の tailnet のポリシーは既定の「全許可」（2026-12-14、手元の端末に配られたパケットフィルタで確認）。Tailscale の規則は足し算で、狭い規則を足しても広い規則は打ち消せない。そこで、全許可の規則を次の規則に**置き換える**。HA と VM にはタグを付け、人の端末（タグの無い端末）と分ける。
 
-ポリシーの案（Tailscale の管理画面の Access controls。ユーザーが反映する）:
+| 送り元 | 宛先 | ポート | 用途 |
+|---|---|---|---|
+| 人の端末（`autogroup:member`） | 人の端末（`autogroup:member`） | すべて | 今までどおりの端末どうしの通信 |
+| 人の端末 | `tag:home-assistant` | tcp:80、tcp:22 | HA の UI（ha-pi-mcp 設計 3.6）と、Terminal & SSH アプリ（使っていれば） |
+| 人の端末 | `tag:aircon-vm` | tcp:22、tcp:8000 | VM の SSH、UI と操作 |
+| 人の端末 | `autogroup:internet` | すべて | 出口ノードの利用（使っていれば） |
+| `tag:aircon-vm` | `tag:home-assistant` | tcp:80 | 機器の読み書き |
+| `tag:home-assistant` | `tag:aircon-vm` | tcp:8001 | 要約の読み取り |
 
-```jsonc
-{
-  "tagOwners": { "tag:aircon-vm": ["autogroup:admin"] },
-  "grants": [
-    // 人の端末（タグの無い端末）は今までどおりすべてに届く
-    { "src": ["autogroup:member"], "dst": ["*"], "ip": ["*"] },
-    // VM は HA の HTTP だけ
-    { "src": ["tag:aircon-vm"], "dst": ["100.64.0.10"], "ip": ["tcp:80"] }
-  ]
-  // ssh・nodeAttrs など既存の項目はそのまま残す
-}
-```
-
-- VM で `sudo tailscale up --advertise-tags=tag:aircon-vm --accept-routes=false --accept-dns=false` を実行してタグを付ける（タグの付いた端末は、人の所有から外れ、`autogroup:member` に入らない）。
-- HA（人の所有の端末）から VM の 8000 番へは、1行目の規則で届く。PC から VM への SSH と UI の閲覧も同じ。
-- 反映の後、VM から HA の 80 番に届き、PC（100.64.0.30）の任意のポートに届かないことを確かめる（受け入れの検証 5）。
-- 既存の規則（Tailscale SSH の `ssh` の項目など）を消さないよう、管理画面の今のポリシーを写してから足す。反映の差分は G2' の後にユーザーに見せる。
+- HA にタグを付けるのは、HA から VM への規則を HA だけにするため（HA が人の端末のままだと、人の端末からの規則と区別できず、HA が VM の 8000 番にも届く）。タグの付いた端末は鍵の期限が既定で無効になり、ha-pi-mcp 設計 3.6 の「鍵の期限を無効にする」と合う。HA へのタグの付け方（Tailscale アプリの設定かログインのし直し）は、工程 11 で ha-pi-mcp の手順に足す。
+- 今のポリシーにある `acls` と `grants` を両方見て、全許可（`*` → `*`）をすべて消す。`ssh` の項目などは残す。今のポリシーの写しと差分は G2' の後にユーザーに見せ、反映はユーザーが管理画面で行う。
+- ポリシーの `tests` に、次を許可と拒否の両方で書き、反映の前に管理画面の検証を通す: VM → HA:80 は許可、VM → HA:22・人の端末・出口ノードは拒否、HA → VM:8001 は許可、HA → VM:8000 は拒否、人の端末 → VM:22・8000 は許可。
+- 出口ノードが広告している 192.168.0.0/16 への経路は、VM では `--accept-routes=false` なので使われない。ポリシーでも VM からの送り先に入れない。
+- OCI のセキュリティリストの UDP 500・4500（IPsec 用）は要らなくなるので閉じる。22/tcp だけが残る。
+- 既存の tailnet の端末の中に、ほかの用途で全許可に頼っているものがないか（Proxmox や Pi-hole など、今は止まっている端末を含む）を、置き換える前に管理画面の端末一覧で確かめる。
 
 ## 5. 状況の公開
-### 5.1 VM の要約 API（`GET /api/summary`）
-機器や SwitchBot、Gemini に問い合わせず、メモリにある最後の結果だけを返す（HA が5分ごとに読んでも、外の API の回数が増えない）。
+### 5.1 判断の結果の持ち方（scheduler の変更）
+要約に出すため、scheduler は機器ごとに次の最後の値をメモリに持つ。判断の途中の例外の経路でも更新する。
+
+| 項目 | 中身 |
+|---|---|
+| `read_at`・`read_ok` | 最後に読み取りを試みた時刻と、読めたか（stale でないか） |
+| `decided_at`・`outcome` | 最後の判断の時刻と結果（`no_change`、`written`、`partial`、`unknown`、`failed`、`skipped`、`error`） |
+| `message` | 判断の `message_ja`（無ければ `reasoning`）を 200 字で切ったもの |
+
+### 5.2 要約の待受（`:8001`、`GET /api/summary`）
+- UI と操作の待受（8000）とは別の FastAPI アプリにし、`GET /api/summary` だけを持たせる。同じプロセスの中で、scheduler のメモリを読む。
+- 機器や SwitchBot、Gemini に問い合わせない（HA が5分ごとに読んでも、外の API の回数が増えない）。
 
 ```json
 {
   "generated_at": "2026-12-14T18:00:00+09:00",
   "auto_control_enabled": true,
-  "last_snapshot_at": "2026-12-14T17:58:02+09:00",
-  "devices_stale": false,
+  "loop_alive": true,
   "units": [
-    {"id": "aircon_living", "name": "リビング", "stale": false, "is_on": true,
-     "mode": "heat", "target": 21, "room_temp": 22.4,
-     "decision_at": "2026-12-14T17:52:00+09:00", "should_change": false, "written": false,
+    {"id": "aircon_living", "name": "リビング", "read_at": "2026-12-14T17:58:02+09:00", "read_ok": true,
+     "is_on": true, "mode": "heat", "target": 21, "room_temp": 22.4,
+     "decided_at": "2026-12-14T17:52:00+09:00", "outcome": "no_change",
      "message": "室温が目標に近いため現状を維持します"}
   ],
   "review": {"remaining_today": 40, "month_left_jpy": 790}
 }
 ```
 
-- `message` は判断の `message_ja` を 200 字で切る（HA の state の上限 255 字に収めるため）。
-- まだ一度も集めていないときは `last_snapshot_at` を null にし、`units` は空にする。
+- `loop_alive` は、自動制御の周期が最後に回った時刻が、周期（10 分）の2倍より新しいか。自動制御がオフのときは、読み取りの周期で判定する。HTTP は動いているのに周期だけが止まった状態を見分けるため。
+- まだ一度も読んでいない機器は `read_at` を null にする。
 
-### 5.2 HA の RESTful センサー（ha-pi-mcp の `config/`）
-`rest` の統合で `http://100.64.0.20:8000/api/summary` を 300 秒ごと、タイムアウト 10 秒で読む。エンティティにはすべて `unique_id` を付ける（MCP への公開の設定を画面でできるようにするため）。
+### 5.3 HA の RESTful センサー（ha-pi-mcp の `config/`）
+`rest` の統合で `http://100.64.0.20:8001/api/summary` を 300 秒ごと、タイムアウト 10 秒で読む。エンティティにはすべて `unique_id` を付ける（MCP への公開の設定を画面でできるようにするため）。
 
 | エンティティ | 中身 | recorder |
 |---|---|---|
 | `binary_sensor.space_comfort_auto_control` | 自動制御のオン・オフ | 記録する |
-| `binary_sensor.space_comfort_device_problem` | 機器の状態が取れていない（`devices_stale`）。device_class は problem | 記録する |
-| `sensor.space_comfort_living_decision` | リビングの直近の判断の `message`。属性に `decision_at`・`should_change`・`written` | 記録しない |
+| `binary_sensor.space_comfort_problem` | 問題がある（device_class は problem）。`loop_alive` が false、どれかの機器の `read_ok` が false か `read_at` が 20 分より古い、どれかの `outcome` が `failed`・`unknown`・`error` のどれかなら on | 記録する |
+| `sensor.space_comfort_living_decision` | リビングの直近の判断の `message`。属性に `decided_at`・`outcome`・`read_at` | 記録しない |
 | `sensor.space_comfort_bedroom_decision` | 寝室の同じもの | 記録しない |
-| `sensor.space_comfort_last_snapshot` | `last_snapshot_at`（device_class は timestamp） | 記録しない |
+| `sensor.space_comfort_generated_at` | `generated_at`（device_class は timestamp） | 記録しない |
 
-- 判断の文は VM の `decisions.jsonl` に全部残るので、HA には記録しない（ha-pi-mcp 設計 5.3 の除外に足す）。SD に書くのは binary_sensor 2つの変化だけで、1日に数回の見込み。
-- VM が止まると、5つとも `unavailable` になる。ha-pi-mcp の監視（設計 7.1）に「`binary_sensor.space_comfort_auto_control` が 30 分 `unavailable`」を足すかは G2' で決める。
+- recorder から除外するのは上の3つ（判断2つと `generated_at`）。判断の文は VM の `decisions.jsonl` に全部残る（ha-pi-mcp 設計 5.3 の除外に、この entity_id を足す）。
+- SD への書き込みが増えるのは、主に記録する binary_sensor 2つの変化と、VM の操作でエアコン・空清の状態が変わったときの記録（今の手動の操作と同じ種類のもの）。VM や回線が止まっている間は、`rest` の取得の失敗がログに出る。どれだけ増えるかは工程 13 で、ha-pi-mcp の書き込みの指標（設計 5.7）で1週間比べる。
+- VM が止まると、5つとも `unavailable` になる。ha-pi-mcp の監視（設計 7.1）に「`binary_sensor.space_comfort_problem` が on か `unavailable` のまま 30 分」の通知を足すかは G2' で決める。
 
-### 5.3 Claude から読む
+### 5.4 Claude から読む
 - 5つのエンティティと、エアコン2台の climate、空気清浄機の fan を、ha-pi-mcp の MCP の読み取り用のコネクタに公開する（ha-pi-mcp 設計 4.2 の案A。セットアップ手順 14.9 で公開する機器を決めるときに一緒に決める）。
 - 操作用のコネクタにエアコンを出すかは、この設計の範囲外（ha-pi-mcp の 14.9 で決める）。
 - 既存の stdio の MCP（`src/mcp/server.py`）は、手元の開発と確認用に残す。本番の VM では動かさない。
@@ -193,36 +248,52 @@ VM は自宅 LAN（192.168.0.0/16）に届かないので、エアコンと空�
 ## 6. 失敗したときの動き
 | 起きること | VM の動き | 見え方 |
 |---|---|---|
-| HA が止まっている・Tailscale が切れている | 読み取りが失敗し、15 分まではキャッシュ（stale）、その後は機器なしの stale。判断は「現状維持」 | VM の UI と `devices_stale`。HA 自体の停止は ha-pi-mcp の外からの監視（設計 7.2）が知らせる |
-| トークンが無効（401） | 同上。ログに「HA のトークンが無効」 | 同上 |
-| エンティティ ID が変わった | 起動時の確かめで警告、その機器は stale | 同上 |
-| HA は動いているが機器から読めていない | `unavailable` か鮮度切れで stale | HA の画面でも `unavailable` |
-| 書き込みの途中で失敗 | そこで止めて False。判断の記録に `written: false` | 判断の記録と UI |
+| HA が止まっている・Tailscale が切れている | 読み取りが失敗し、15 分まではキャッシュ（stale）、その後は機器なしの stale。判断は「現状維持」。停止は HA の画面かリモコンで（3.9） | VM の UI。HA 自体の停止は ha-pi-mcp の外からの監視（設計 7.2）が知らせる |
+| トークンが無効（401） | 同上。ログに「HA のトークンが無効」 | VM の UI、`space_comfort_problem` |
+| 必須のエンティティの ID が変わった | 起動時の確かめで警告、その機器は stale | 同上 |
+| 補助のエンティティの ID が変わった | その値だけ None、警告。制御は続く | ログ |
+| HA は動いているが機器から読めていない | `unavailable` か鮮度切れで stale（3.3 の仮説が正しければ） | HA の画面でも `unavailable` |
+| 書き込みの途中で失敗・タイムアウト | そこで止める。届いた項目があれば待ちの時刻を記録し、次の読み取りを新しくする（3.6） | 判断の記録の `written`、`space_comfort_problem` |
+| 書き込みが受け付けられたのに状態が変わらない | `confirmed=False` を記録し、次の周期は実際の状態から判断（3.7） | 判断の記録 |
 | VM が止まっている | — | HA の 5つのエンティティが `unavailable` |
+| VM は動いているが周期が止まった | — | `loop_alive=false` で `space_comfort_problem` が on |
+| VM の時計がずれている | 3.3 の「60 秒より先」で失敗になりうる | ログ。VM で時刻同期が動いていることを工程 14 で確かめる（`timedatectl` の `System clock synchronized`） |
 
 ## 7. HA への移設（案 C）を判断する基準
 工程 15 で、1か月ほどの運用の後に次を見て決める。
 - VM の停止や Tailscale の切断で、制御が止まった回数と長さ
 - Pi の SD への書き込み量と、HA の応答の遅れ（ha-pi-mcp の指標）
 - OCI の Always Free の制約（メモリ 1GB、回収の通知）による手間
-- 移すなら、コンテナを HA のアプリ（ローカルのアプリのリポジトリ）にし、機器は HA の API で読む（ECHONET Lite を直接使うと HA の統合と UDP 3610 を取り合う）
+- 移すなら、コンテナを HA のアプリ（ローカルのアプリのリポジトリ）にし、機器は HA の API で読む（ECHONET Lite を直接使うと HA の統合と UDP 3610 を取り合う）。トークンと Tailscale の経路は要らなくなる
 
 ## 8. ha-pi-mcp に足す変更（G2' の承認後に ha-pi-mcp のリポジトリで反映する）
 | 場所 | 足すこと |
 |---|---|
 | 設計 3.4 のユーザーの表 | `<AIRCON_VM_USER>`（管理者でない、ローカルのみはオフ、MFA 必須、空間コンフォートの VM のトークン用）と、その理由 |
-| 設計 3.6 | tailnet の ACL（4章）。VM はタグ付きで HA の 80 番だけ。HA の Tailscale アプリで tailnet への外向きの通信を使う（RESTful センサー）こと |
+| 設計 2.1 | 2.1 の未検証の項目（長期トークンで `/api/mcp` が使えるか）の結果と、選んだ対策 |
+| 設計 3.6 | tailnet の ACL（4章）。HA に `tag:home-assistant` を付けること。HA の Tailscale アプリで tailnet への外向きの通信を使う（RESTful センサー）こと |
 | 設計 4.5 | VM のトークンの失効の手順（トークンを消す、ユーザーを無効にする） |
-| 設計 5.3 | 判断の文のセンサー3つを recorder から除外 |
-| 設計 12 章（家の機器） | 空間コンフォートの VM が climate・fan・switch を操作すること（同じ機器を HA の自動化でも動かすときは、どちらが主かを決める） |
-| `config/` | 5.2 の `rest` の設定 |
-| セットアップ手順 14.9 | 公開するエンティティに 5.3 の分を足す |
+| 設計 5.3 | 5.3 の3つのエンティティを recorder から除外 |
+| 設計 7.1 | 5.3 の監視の通知（G2' で足すと決めたとき） |
+| 設計 12 章（家の機器） | 空間コンフォートの VM が climate・fan・switch を操作すること。同じ機器を HA の自動化でも動かすときは、どちらが主かを決める。エアコン・空清のエンティティの名前を変えるときは、空間コンフォートのレイアウトも同時に直すこと |
+| `config/` | 5.3 の `rest` の設定 |
+| セットアップ手順 14.9 | 公開するエンティティに 5.4 の分を足す |
 
-## 9. 確かめていないこと（工程 11〜14 で確かめる）
-| 項目 | 確かめ方 |
-|---|---|
-| HA の Tailscale アプリ（既定の `userspace_networking: false`）で、HA の Core から VM の 100.x に届く | アプリの文書から推した【未検証の仮説】。RESTful センサーを足したときに値が入るかで確かめる。届かなければ、要約を VM から HA に送る向きに変える（そのときは管理者の権限が要るので設計をやり直す） |
-| ha-pi-mcp の Tailscale アプリの設定が既定のまま（`userspace_networking` を変えていない） | アプリの設定画面をユーザーに見てもらう |
-| 管理者でないユーザーのトークンで、climate・fan・switch のサービスが呼べる | 2.1 のソースの読みから推した。工程 14 の dry-run の前に1回ずつ試す |
-| state の JSON に `last_reported` がある | HA 2026.12 の `GET /api/states/<id>` の応答で確かめる。無ければ `last_updated` を使う |
-| サービスの呼び出しから HA の state への反映の遅れ | 工程 14 で測る。長ければ 3.3 の扱いを見直す |
+## 9. 確かめていないこと（受け入れの条件に入れる）
+| 工程 | 項目 | 合格の条件 |
+|---|---|---|
+| 11 | HA の Tailscale アプリ（既定の `userspace_networking: false`）で、HA の Core から VM の 100.x:8001 に届く。ha-pi-mcp でこの設定を変えていない | RESTful センサーに値が入る。届かなければ、要約を VM から HA に送る向きに変える（管理者の権限が要るので設計をやり直す） |
+| 11 | ACL の反映後の実際の到達範囲 | 4章の `tests` が通り、VM から HA の 80 番以外・人の端末に届かず、人の端末から VM の SSH・UI と HA の UI に届く |
+| 11 | VM 用トークンで、インターネットから `/api/mcp`・`/api/mcp/assist` を使えるか、使えるならどのツールか | 結果を ha-pi-mcp 設計 2.1 に書き、2.1 の案 a・b を決める |
+| 12 | 管理者でないユーザーのトークンで、climate・fan・switch の各サービスが呼べる | 3.6・3.8 のサービスがすべて 200 |
+| 12 | `last_reported` が、値が変わらなくても進む | 停止中のエアコンを 30 分以上置いて、stale にならない |
+| 12 | 空清の全8段階・auto・停止中からの風量指定 | 書き込みの後の読み戻しが意図した段階になり、停止中からの指定で起動する。37.5・62.5 を受け付ける |
+| 14 | HA を動かしたまま、機器だけを切る（機器の電源プラグか Wi-Fi） | 15 分以内に stale になり、自動制御が古い値で書き込まない |
+| 14 | 冬に、停止前が冷房・除湿・暖房の機器と、停止前のモードが分からない機器に、モード指定なしの起動を出す | 冷房・除湿で起動しない。分からないときは起動しない |
+| 14 | モードの変更が通った後に温度の変更が失敗する、タイムアウトする、途中で自動制御をオフにする | 判断の記録で `partial`・`unknown` が分かり、待ちの時刻が記録され、続けて誤った操作をしない |
+| 14 | 補助のエンティティだけが 404 になる、必須のエンティティの名前が変わる | 補助の障害では制御が続き、停止もできる。必須の名前の変更では stale になり、別の機器に送らない |
+| 14 | サービスの呼び出しから HA の state への反映の遅れ | 30 秒以内。超えるなら 3.7 を見直す |
+| 14 | HA・VM・Tailscale をそれぞれ止めて戻す | 止まったことが `space_comfort_problem` か外からの監視で分かり、戻った後に古い判断を実行しない |
+| 14 | VM の操作が HA にどう記録されるか（`context.user_id`、ログブック） | 2.2 の見込みを確かめ、違えば 2.2 を直す |
+| 14 | 要約の待受は動いていて周期だけが止まった状態 | `space_comfort_problem` が on になる |
+| 13 | 通常時と障害の続く時の負荷 | HA の応答の時間、HTTP の回数、DB・ログ・SD の書き込みの量を記録し、ha-pi-mcp の指標に収まる |
