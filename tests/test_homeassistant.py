@@ -220,6 +220,25 @@ async def test_mapping(ha):
         ha.client.get_aircon_state(AC)
 
 
+async def test_layout_api_cannot_change_entities(ha):
+    # 画面から任意のエンティティを指させない（VM のトークンで別の機器を操作させないため）
+    layout = ha.layout.model_copy(deep=True)
+    layout.devices[0].ha_entities = {**layout.devices[0].ha_entities, "climate": "climate.heater_plug"}
+    with pytest.raises(ValueError, match="画面から変更できません"):
+        await ha.service.save_layout(layout)
+    layout = ha.layout.model_copy(deep=True)
+    layout.devices.append(layout.devices[0].model_copy(update=dict(id="new", ip_address="127.0.0.9",
+                                                                   ha_entities={"climate": "climate.z"})))
+    with pytest.raises(ValueError, match="画面から変更できません"):
+        await ha.service.save_layout(layout)
+    assert not settings.layout_file_path.exists()
+    stored = ha.layout.devices[0].ha_entities
+    layout = ha.layout.model_copy(deep=True)
+    layout.devices[0].ha_entities = None
+    await ha.service.save_layout(layout)
+    assert ha.service.controller.aggregator.layout.devices[0].ha_entities == stored
+
+
 async def test_manual_stop(ha):
     with pytest.raises(ValueError, match="停止中"):
         await ha.service.control(AirconControlCommand(mode="heat"))

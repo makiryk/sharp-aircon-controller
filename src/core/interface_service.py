@@ -131,6 +131,18 @@ class InterfaceService:
         for item in layout.furniture:
             if any(not math.isfinite(v) or v <= 0 for v in (item.width, item.depth)):
                 raise ValueError("家具サイズは正の有限値が必要です")
+        # HA のエンティティ ID は画面（認証のない UI の待受）から変えさせない。変えられると、VM の HA のトークンで
+        # 任意のエンティティ（暖房器具のプラグなど）を操作させられる。変えるときは layout.json を直接直す。
+        current_layout = self.controller.aggregator.layout
+        if current_layout is None and layout_path().exists():
+            current_layout = FloorMapLayout.model_validate_json(layout_path().read_text(encoding="utf-8"))
+        current = {d.id: d.ha_entities for d in current_layout.devices} if current_layout else {}
+        for item in layout.devices:
+            stored = current.get(item.id)
+            if item.ha_entities is None:
+                item.ha_entities = stored
+            elif item.ha_entities != stored:
+                raise ValueError("HA のエンティティは画面から変更できません（layout.json を直接編集してください）")
         for item in layout.devices:
             if not math.isfinite(item.height_meters) or item.height_meters < 0:
                 raise ValueError("設置高さが無効です")
