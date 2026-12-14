@@ -129,7 +129,7 @@ ECHONET Lite では停止中も最後のモード（B0）が読めた。冬の�
 | `direction` | — | 書かずに、捨てたことを結果に入れる（判断側は `air_direction` が None の機種に風向を出さないので、通常は来ない） |
 | `plasmacluster` | `switch.turn_on`／`switch.turn_off` | 補助のエンティティが無ければ、送らずに捨てたことを結果に入れる |
 
-結果は bool でなく、次の `WriteResult` で返す（`EchonetClient` も同じ形に合わせる。ECHONET Lite は1回の要求で全部を書くので、全部成功か全部失敗のどちらか）。
+結果は bool でなく、次の `WriteResult` で返す（`EchonetClient` も同じ形に合わせる。ECHONET Lite のエアコンは1回の要求で全部を書くので、全部成功か全部失敗のどちらか。空気清浄機は風量・加湿・モードを別々の要求で送るので、通った項目を applied、拒まれた項目を failed、その後ろを dropped にする）。
 
 | 項目 | 中身 |
 |---|---|
