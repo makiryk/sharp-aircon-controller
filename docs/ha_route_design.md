@@ -246,7 +246,7 @@ ECHONET Lite では停止中も最後のモード（B0）が読めた。冬の�
 }
 ```
 
-- `loop_alive` は、自動制御の周期が最後に回った時刻が、周期（`AUTO_TUNE_INTERVAL_MINUTES`）の2倍より新しいか。自動制御がオフのときは、読み取りの周期で判定する。HTTP は動いているのに周期だけが止まった状態を見分けるため。
+- `loop_alive` は、自動制御の周期が最後に回った時刻が、周期（`AUTO_TUNE_INTERVAL_MINUTES`）の2倍より新しいか。自動制御のオン・オフで記録する時刻が分かれるので、自動制御の周期と読み取りだけの周期の、新しいほうで判定する（切り替えた直後に誤って false にならないため）。HTTP は動いているのに周期だけが止まった状態を見分けるため。
 - まだ一度も読んでいない機器は `read_at` を null にする。
 
 ### 5.3 HA の RESTful センサー（ha-pi-mcp の `config/`）
@@ -255,7 +255,7 @@ ECHONET Lite では停止中も最後のモード（B0）が読めた。冬の�
 | エンティティ | 中身 | recorder |
 |---|---|---|
 | `binary_sensor.space_comfort_auto_control` | 自動制御のオン・オフ | 記録する |
-| `binary_sensor.space_comfort_problem` | 問題がある（device_class は problem）。`loop_alive` が false、どれかの機器の `read_ok` が false か `read_at` が 20 分より古い、どれかの機器の `problem` が true なら on | 記録する |
+| `binary_sensor.space_comfort_problem` | 問題がある（device_class は problem）。`loop_alive` が false、機器が無い、どれかの機器の `read_ok` が false、どれかの機器の `problem` が true なら on。読み取りの古さは HA 側では見ない（周期が 30〜60 分で変わり、HA 側で時間を決めると誤報になるため。止まりは `loop_alive` で分かる） | 記録する |
 | `sensor.space_comfort_living_decision` | リビングの直近の判断の `message`。属性に `decided_at`・`outcome`・`read_at` | 記録しない |
 | `sensor.space_comfort_bedroom_decision` | 寝室の同じもの | 記録しない |
 | `sensor.space_comfort_generated_at` | `generated_at`（device_class は timestamp） | 記録しない |
