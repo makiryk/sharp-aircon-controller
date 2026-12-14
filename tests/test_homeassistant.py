@@ -786,6 +786,37 @@ async def test_review_outcomes_in_log_and_summary(ha, monkeypatch):
     assert unit["outcome"] == "interrupted" and unit["problem"] is False
 
 
+async def test_interrupted_without_review(ha, monkeypatch):
+    # レビューの無い経路でも、途中で止めたときは送っていない項目を判断の記録に残さない
+    monkeypatch.setattr(settings, "review_enabled", False)
+    monkeypatch.setattr("src.core.scheduler.is_sleep_time", lambda dt=None: False)
+    ha.ctl.safety_guard.min_change_interval_seconds = 0
+    ha.ctl.safety_guard.min_mode_change_interval_seconds = 0
+    log_path = ha.path.parent / "log"
+    ha.ac["state"] = "heat"
+    ha.ac["attributes"]["temperature"] = 21
+    ha.ac["attributes"]["fan_mode"] = "level_4"
+    ha.data["sensor.out"]["state"] = "28"
+    ha.ai.evaluate_climate.return_value = decision(mode="cool", target_temperature=25, air_volume="low")
+    orig_post = ha.client.http.post
+
+    def stop_after_first_post(*args, **kwargs):
+        resp = orig_post(*args, **kwargs)
+        ha.ctl.set_auto_control(False)
+        return resp
+
+    ha.client.http.post = stop_after_first_post
+    ha.posts.clear()
+    _, res = await ha.ctl.run_once(automatic=True)
+    ha.client.http.post = orig_post
+    rec = json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert len(ha.posts) == 1
+    assert rec["outcome"] == "interrupted" and rec["commands"] == {"mode": "cool"}
+    assert "中断" in rec["reasoning"] and "25" not in rec["reasoning"]
+    assert res.commands.target_temperature is None and res.commands.air_volume is None
+    assert ha.ctl.last_decisions[next(iter(ha.ctl.last_decisions))].commands.target_temperature is None
+
+
 async def test_remember_reads_preserves_room_temp_on_empty_snapshots(ha):
     ha.layout.devices[1].is_primary_human_point = True
     ha.ac["attributes"]["current_temperature"] = 28.5

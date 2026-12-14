@@ -589,25 +589,30 @@ class AutoAirconController:
                                extra=extra, touched=touched)
             raise
         if skipped:  # stopped while writing: log what was really sent, not what was meant
-            if "aircon" in skipped:
-                decision = AIControlDecision(should_change=False, commands=AirconControlCommand(),
-                                             reasoning=MESSAGES["auto_off"], user_message_ja=MESSAGES["auto_off"],
-                                             source=decision.source)
-            elif "partial" in skipped:
-                dropped_keys = [k for k, v in written.dropped.items() if v == STOPPED]
-                for k in dropped_keys:
-                    if k in COMMAND_FIELDS:
-                        setattr(decision.commands, COMMAND_FIELDS[k], None)
-                applied_text = "・".join(FIELD_LABELS.get(k, k) for k in written.applied)
-                dropped_text = "・".join(FIELD_LABELS.get(k, k) for k in dropped_keys)
-                decision.user_message_ja = f"自動運転が止められたため途中で中断しました（適用済み: {applied_text}）"
-                decision.reasoning = f"{decision.user_message_ja}。未送信の項目（{dropped_text}）は変更していません"
-            else:
-                self._drop(decision, PURIFIER_FIELDS, "自動運転が止められたため空気清浄機は変更しません")
-                decision.user_message_ja += "（自動運転が止められたため、空気清浄機は変更していません）"
+            decision = self._interrupted(decision, written, skipped)
             extra["message_ja"] = decision.user_message_ja
         self._log_decision(snapshot, decision, key, False, False, None, written, extra=extra, touched=touched)
         self.last_decisions[key] = decision
+        return decision
+
+    def _interrupted(self, decision: AIControlDecision, written: WriteResult, skipped) -> AIControlDecision:
+        """Rewrite a decision cut short by stopping auto control so it shows only what was really sent."""
+        if "aircon" in skipped:
+            return AIControlDecision(should_change=False, commands=AirconControlCommand(),
+                                     reasoning=MESSAGES["auto_off"], user_message_ja=MESSAGES["auto_off"],
+                                     source=decision.source)
+        if "partial" in skipped:
+            dropped_keys = [k for k, v in written.dropped.items() if v == STOPPED]
+            for k in dropped_keys:
+                if k in COMMAND_FIELDS:
+                    setattr(decision.commands, COMMAND_FIELDS[k], None)
+            applied_text = "・".join(FIELD_LABELS.get(k, k) for k in written.applied)
+            dropped_text = "・".join(FIELD_LABELS.get(k, k) for k in dropped_keys)
+            decision.user_message_ja = f"自動運転が止められたため途中で中断しました（適用済み: {applied_text}）"
+            decision.reasoning = f"{decision.user_message_ja}。未送信の項目（{dropped_text}）は変更していません"
+            return decision
+        self._drop(decision, PURIFIER_FIELDS, "自動運転が止められたため空気清浄機は変更しません")
+        decision.user_message_ja += "（自動運転が止められたため、空気清浄機は変更していません）"
         return decision
 
     async def run_once(self, force=False, dry_run=False, user_feedback=None,
@@ -621,12 +626,14 @@ class AutoAirconController:
         decision = await self.ai_engine.evaluate_climate(snapshot, **({"user_preference": user_feedback} if user_feedback is not None else {}))
         decision = decision.model_copy(deep=True)
         decision, _ = self._guard(decision, snapshot, key, force, user_feedback)
-        written = WriteResult()
+        written, skipped = WriteResult(), []
         try:
-            await self._write(written, decision, snapshot, dry_run, still_ok, touched=touched)
+            await self._write(written, decision, snapshot, dry_run, still_ok, skipped=skipped, touched=touched)
         except Exception as exc:
             self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written, error=error_text(exc), touched=touched)
             raise
+        if skipped:
+            decision = self._interrupted(decision, written, skipped)
         self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written, touched=touched)
         self.last_decisions[key] = decision
         return decision
