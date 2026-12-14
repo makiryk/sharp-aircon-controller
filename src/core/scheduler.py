@@ -602,6 +602,7 @@ class AutoAirconController:
             await self._write(written, decision, snapshot, False, still_ok=lambda: self._still_automatic(unit),
                               skipped=skipped, touched=touched)
         except asyncio.CancelledError as exc:
+            self._drop_cancelled(decision, written)
             if skipped:
                 decision = self._interrupted(decision, written, skipped)
                 extra["message_ja"] = decision.user_message_ja
@@ -622,6 +623,13 @@ class AutoAirconController:
         self.last_decisions[key] = decision
         return decision, written
 
+    @staticmethod
+    def _drop_cancelled(decision: AIControlDecision, written: WriteResult):
+        """Items never sent because the caller was cancelled must not look sent."""
+        for k, v in written.dropped.items():
+            if v == CANCELLED and k in COMMAND_FIELDS:
+                setattr(decision.commands, COMMAND_FIELDS[k], None)
+
     def _interrupted(self, decision: AIControlDecision, written: WriteResult, skipped) -> AIControlDecision:
         """Rewrite a decision cut short by stopping auto control so it shows only what was really sent."""
         if "aircon" in skipped:
@@ -629,7 +637,7 @@ class AutoAirconController:
                                      reasoning=MESSAGES["auto_off"], user_message_ja=MESSAGES["auto_off"],
                                      source=decision.source)
         if "partial" in skipped:
-            dropped_keys = [k for k, v in written.dropped.items() if v == STOPPED]
+            dropped_keys = [k for k, v in written.dropped.items() if v in (STOPPED, CANCELLED)]
             for k in dropped_keys:
                 if k in COMMAND_FIELDS:
                     setattr(decision.commands, COMMAND_FIELDS[k], None)
@@ -657,6 +665,7 @@ class AutoAirconController:
         try:
             await self._write(written, decision, snapshot, dry_run, still_ok, skipped=skipped, touched=touched)
         except asyncio.CancelledError as exc:
+            self._drop_cancelled(decision, written)
             if skipped:
                 decision = self._interrupted(decision, written, skipped)
             error = error_text(exc.__cause__) if exc.__cause__ is not None else None
@@ -737,15 +746,23 @@ class AutoAirconController:
             target = decision.commands.target_temperature
             current = snapshot.aircon.target_temperature
             lower, upper = math.ceil(bounds[0]), math.floor(bounds[1])
-            if (decision.commands.mode in ("cool", "heat") or current is None
-                    or not math.isfinite(current) or not bounds[0] <= current <= bounds[1]):
+            if decision.commands.mode in ("cool", "heat"):
+                # A switch to cool/heat carries an absolute setting for the new mode.
                 integer = max(lower, min(upper, round(target)))
+            elif current is None or not math.isfinite(current):
+                integer = None  # SafetyGuard already refuses this; never write blind
+            elif not bounds[0] <= current <= bounds[1]:
+                # Back into the safe range, by at most 1℃ when that is enough.
+                lo, hi = max(lower, math.ceil(current - 1)), min(upper, math.floor(current + 1))
+                integer = (min(max(round(target), lo), hi) if lo <= hi
+                           else lower if current < bounds[0] else upper)
             else:
-                # There is exactly one integer in each directed one-degree interval.
-                integer = math.floor(current) + 1 if target > current else math.ceil(current) - 1
-                if target == current or not lower <= integer <= upper:
-                    self._drop(decision, ("target_temperature",), "指定方向に変更できる整数温度がありません")
-                    integer = None
+                # The one integer within 1℃ in the asked direction, unless staying is as close to the target.
+                step = math.floor(current) + 1 if target > current else math.ceil(current) - 1
+                integer = (step if target != current and lower <= step <= upper
+                           and abs(target - step) < abs(target - current) else None)
+            if integer is None:
+                self._drop(decision, ("target_temperature",), "指定方向に変更できる整数温度がありません")
             decision.commands.target_temperature = integer
         return decision, forced_heat and decision.commands.mode == "heat"
 

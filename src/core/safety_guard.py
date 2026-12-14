@@ -45,7 +45,10 @@ class SafetyGuard:
             if not current_aircon.mode_known and command.mode in (None, "keep"):
                 target = None
                 result.reasoning += "。現在の運転モードが不明のため温度は変更しません"
-            elif (current is None or not math.isfinite(current)) and mode not in ("cool", "heat"):
+            elif (current is None or not math.isfinite(current)) and not (
+                    command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode):
+                # Without the present setting the ±1℃ step cannot be checked; only a switch to cool/heat
+                # may carry an absolute setting.
                 target = None
                 result.reasoning += "。現在の設定温度が不明（自動運転など）のため温度は変更しません"
             elif current is None or not math.isfinite(current) or (

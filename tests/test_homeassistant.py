@@ -1005,9 +1005,18 @@ def test_default_interval_matches_config():
 
 
 @pytest.mark.parametrize("mode,current,target,expected", [
-    ("heat", 22.5, 22.5, None), ("heat", 22.5, 22.7, 23), ("heat", 22.2, 22.1, 22),
-    ("heat", 22.5, 22.3, 22), ("heat", 22.2, 23.5, 23), ("cool", 28.5, 29, None),
-    ("heat", None, 22.7, 23), ("heat", float("nan"), 22.7, 23),
+    # 範囲の中: 向きを守り今の値から 1℃ 以内の整数。変えないほうが target に近い（同じ）なら変えない
+    ("heat", 22.5, 22.5, None), ("heat", 22.5, 22.7, None), ("heat", 22.2, 22.1, None),
+    ("heat", 22.5, 22.3, None), ("heat", 22.5, 23, 23), ("heat", 22.5, 22, 22),
+    ("heat", 22.2, 23.5, 23), ("heat", 22.8, 22.0, 22), ("cool", 28.5, 29, None), ("cool", 28.5, 27, 28),
+    # 今の値が整数（ECHONET と同じ）
+    ("heat", 22, 22.3, None), ("heat", 22, 22.7, 23), ("heat", 22, 25, 23),
+    # 範囲の外: 1℃ 以内で範囲に入れるならそれ、届かなければ範囲の端
+    ("heat", 18.5, 19.5, 19), ("heat", 18.6, 19.6, 19), ("cool", 23.6, 24.6, 24), ("heat", 17.5, 19, 19),
+    ("heat", 25, 22, 24), ("heat", 25.7, 22, 24),
+    # 今の値が分からないときは、切り替えでなければ変えない
+    ("heat", None, 22.7, None), ("heat", float("nan"), 22.7, None),
+    # cool から heat への切り替え: 新しいモードの絶対値（範囲の中の整数）
     ("cool", 26, 22.3, 22),
 ])
 async def test_guard_integer_temperature(ha, monkeypatch, mode, current, target, expected):
@@ -1051,6 +1060,10 @@ async def test_shutdown_during_post(ha, monkeypatch, failure):
         await task
     record = json.loads((ha.path.parent / "log").read_text(encoding="utf-8"))
     assert "purifier.volume" in record["dropped"]
+    # 取り消しで送らなかった空清の項目は、判断の記録の commands にも残さない
+    assert "air_purifier_airflow" not in (record.get("commands") or {})
+    if not failure:
+        assert ha.ctl.last_decisions["ac"].commands.air_purifier_airflow is None
     if failure:
         assert record["error"] == "RuntimeError" and "ac" not in ha.ctl.last_decisions
     else:
