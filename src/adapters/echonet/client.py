@@ -4,7 +4,7 @@ import math
 import socket
 import time
 from threading import Lock
-from src.core.write_result import WriteResult
+from src.core.write_result import PREVIOUS, WriteResult
 from src.domain.climate import AirconState, AirPurifierState
 
 EHD = bytes.fromhex("1081")
@@ -232,11 +232,21 @@ class EchonetClient:
                     raise ValueError("Unsupported air purifier setting")
                 writes.append({0xF3: mapping[value]})
         fields = [k for k, v in dict(volume=volume, humidification=humidification, mode=mode).items() if v is not None]
-        for properties in ([] if self.mock_mode else writes):
-            result = self._request(ip, AIR_PURIFIER, 0x61, properties)
-            if any(data != b"" for data in result.values()):
-                return WriteResult(failed=fields)
-        return WriteResult(applied=fields)
+        result = WriteResult()
+        for index, (field, properties) in enumerate(zip(fields, writes)):
+            try:
+                reply = {} if self.mock_mode else self._request(ip, AIR_PURIFIER, 0x61, properties)
+            except Exception:
+                # A missing reply does not establish whether the device acted.
+                result.unknown.append(field)
+            else:
+                if all(data == b"" for data in reply.values()):
+                    result.applied.append(field)
+                    continue
+                result.failed.append(field)
+            result.dropped.update(dict.fromkeys(fields[index + 1:], PREVIOUS))
+            break
+        return result
 
     def get_air_purifier_state(self, ip):
         if self.mock_mode:

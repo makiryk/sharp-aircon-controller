@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -843,8 +844,103 @@ async def test_ha_no_default_ip_fallback_and_strips_url_token(ha, monkeypatch):
     assert await ha.ctl._device_unchanged(snap) is False
 
 
+async def test_cancel_during_readback(ha, monkeypatch):
+    ha.ac["state"] = "heat"
+    ha.ai.evaluate_climate.return_value = decision(power="off")
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    confirm = ha.client._confirm
+
+    def blocked_confirm(*args):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return confirm(*args)
+
+    monkeypatch.setattr(ha.client, "_confirm", blocked_confirm)
+    task = asyncio.create_task(ha.ctl.run_once(force=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert len(ha.posts) == 1
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert ha.ctl._lock.locked() and not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not ha.ctl._lock.locked()
+    assert "ac" in ha.ctl.last_change_times and "ac" in ha.ctl.last_mode_change_times
+    assert ha.ctl.cache_generation == 1 and "ac" not in ha.agg._cache
+    record = json.loads((ha.path.parent / "log").read_text(encoding="utf-8"))
+    assert record["applied"] == ["power"] and record["confirmed"] is True
+    assert ha.ctl.units["ac"]["outcome"] == "written"
+
+
+@pytest.mark.parametrize("codes,outcome", [([400], "failed"), ([500], "unknown"), ([200, 400], "partial")])
+async def test_tune_reports_result(ha, codes, outcome):
+    ha.ac["state"] = "heat"
+    ha.responses = codes.copy()
+    ha.ai.evaluate_climate.return_value = decision(target_temperature=22, air_volume="high")
+    answer = await ha.service.tune(force=True)
+    assert answer["problem"] and answer["executed"] is False
+    assert answer["commands_proposed"].air_volume == "high"
+    assert answer["commands_applied"] == ({"target_temperature": 22} if outcome == "partial" else None)
+    assert answer["result"] == answer["units"][0]["result"]
+    assert answer["result"]["outcome"] == outcome == ha.ctl.units["ac"]["outcome"]
+    assert answer["user_message"] != answer["decision"].user_message_ja
+
+
+@pytest.mark.parametrize("adapter", [False, True])
+async def test_purifier_stopped_before_post(ha, adapter, monkeypatch):
+    monkeypatch.setattr(settings, "review_enabled", False)
+    ha.ac["state"] = "heat"
+    ha.ai.evaluate_climate.return_value = decision(air_volume="high", air_purifier_airflow="med")
+    ac, fan = ha.client.set_aircon_state, ha.client.set_air_purifier_state
+
+    def stop_after_ac(*args, **kwargs):
+        result = ac(*args, **kwargs)
+        if not adapter:
+            ha.ctl.set_auto_control(False)
+        return result
+
+    def stop_in_fan(*args, **kwargs):
+        ha.ctl.set_auto_control(False)
+        return fan(*args, **kwargs)
+
+    ha.client.set_aircon_state = stop_after_ac
+    ha.client.set_air_purifier_state = stop_in_fan
+    await ha.ctl.run_once(automatic=True)
+    unit = ha.ctl.units["ap"]
+    assert unit["decided_at"] and unit["outcome"] == "skipped" and not unit["problem"]
+    assert len(ha.posts) == 1 and ha.ctl.units["ac"]["outcome"] == "interrupted"
+
+
+@pytest.mark.parametrize("current,target,expected", [(22.5, 24, 23), (21.5, 19, 21), (17.5, 19, 19)])
+async def test_fractional_temperature_step(ha, current, target, expected):
+    ha.ac["state"] = "heat"
+    ha.ac["attributes"]["temperature"] = current
+    ha.ai.evaluate_climate.return_value = decision(target_temperature=target)
+    await ha.ctl.run_once(force=True)
+    assert ha.posts[0][1]["temperature"] == expected
+
+
+def test_cli_tune_reports_failure(ha, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "build_controller", lambda mock: ha.ctl)
+    ha.ac["state"] = "heat"
+    ha.ai.evaluate_climate.return_value = decision(air_volume="high")
+    ha.responses = [400]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["tune"])
+    assert exc.value.code == 1
+    assert json.loads(capsys.readouterr().out)[0]["result"]["outcome"] == "failed"
+
+
 def test_app_js_unknown_mode_hint_and_outcome_labels():
     js = (Path(__file__).parents[1] / "src/web/static/app.js").read_text(encoding="utf-8")
+    assert "JSON.stringify(units.map(a=>[a.device_id,a.name,a.ip_address,a.stale]))" in js
+    assert "notice(result.problem?result.user_message" in js
     assert "a.mode_known===false?'不明'" in js
     assert "createElement('small')" in js and "mode-stop-hint" in js
     assert "form.querySelector('.fields').append(hint)" in js

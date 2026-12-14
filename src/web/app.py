@@ -177,7 +177,7 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
                 if not feeling:
                     return response("寒い、暑い、蒸し暑い、風が当たる、静かにして、のいずれかを伝えてください。", False)
                 result = await service.tune(force=True, user_feedback=UserFeedback(feeling=feeling, room=slot("room")).model_dump())
-                return response(result["user_message"])
+                return response(("AI診断で設定に問題がありました。" if result["problem"] else "") + result["user_message"])
             if name in ("HumidifierIntent", "PlasmaclusterIntent"):
                 action = {"つけて": "on", "オン": "on", "入れて": "on", "on": "on",
                           "消して": "off", "オフ": "off", "止めて": "off", "off": "off"}.get(slot("action"))

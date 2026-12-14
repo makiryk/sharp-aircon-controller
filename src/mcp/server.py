@@ -66,7 +66,7 @@ def create_server(controller=None, mock_mode=False) -> FastMCP:
     @server.tool()
     async def run_ai_auto_tune(force: bool = False, feeling: Optional[str] = None,
                                comment: Optional[str] = None, room: Optional[str] = None) -> dict:
-        """AIによる診断と最適化制御を実行。forceは変更間隔制限を省略します。"""
+        """AIによる診断と最適化制御を実行。forceは変更間隔制限を省略します。提案はcommands_proposed、受付結果はunitsごとのresultを参照。problemが真なら問題あり。"""
         return jsonable_encoder(await operations().tune(force=force, user_feedback=
             {"feeling": feeling, "comment": comment} if feeling or comment else None, room=room))
 

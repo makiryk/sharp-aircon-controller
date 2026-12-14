@@ -63,7 +63,10 @@ async def run(args):
         results = await controller.run_all(force=getattr(args, "force", False), dry_run=args.command == "eval",
             user_feedback={"feeling": {"breeze": "breeze_annoying", "quiet": "too_loud"}.get(getattr(args, "feeling", None), getattr(args, "feeling", None)), "comment": getattr(args, "comment", None), "room": getattr(args, "room", None)})
         print(json.dumps([{"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
-                           **d.model_dump()} for s, d in results], ensure_ascii=False, indent=2))
+                           **d.model_dump(), "result": report, "executed": report["written"] is True}
+                          for (s, d), report in zip(results, results.reports, strict=True)], ensure_ascii=False, indent=2))
+        if any(report["problem"] for report in results.reports):
+            raise SystemExit(1)
 
 
 def main(argv=None):

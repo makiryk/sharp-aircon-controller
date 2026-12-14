@@ -4,6 +4,16 @@ import pytest
 from src.adapters.echonet.client import (EchonetClient, encode_packet, decode_packet, AIRCON, SEOJ, NODE_PROFILE)
 
 
+@pytest.mark.parametrize("reply,field", [({0xF3: b"x"}, "failed"), (TimeoutError(), "unknown")])
+def test_purifier_partial_write(reply, field):
+    client = EchonetClient()
+    client._request = MagicMock(side_effect=[{0xA0: b""}, reply])
+    report = client.set_air_purifier_state("127.0.0.1", "low", "on", "sleep").report()
+    assert client._request.call_count == 2
+    assert report["applied"] == ["volume"] and report[field] == ["humidification"]
+    assert report["dropped"] == {"mode": "前の項目の失敗"}
+
+
 def test_packet_bytes():
     packet = encode_packet(1, AIRCON, 0x62, {0x80: b""})
     assert packet.hex() == "1081000105ff0101300162018000"

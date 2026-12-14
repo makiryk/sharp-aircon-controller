@@ -9,7 +9,7 @@ from src.config import settings
 from src.adapters.homeassistant.client import HomeAssistantClient
 from src.core.write_result import WriteResult
 from src.core.ai_engine import validate_commands
-from src.core.scheduler import room_matches
+from src.core.scheduler import COMMAND_FIELDS, room_matches
 from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
 
@@ -253,15 +253,26 @@ class InterfaceService:
             results = await self.controller.run_all(force=force, **({"user_feedback": user_feedback} if user_feedback is not None else {}))
         finally:
             self.invalidate_status()
-        units = [{"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
-                  "executed": d.should_change, "reasoning": d.reasoning, "user_message": d.user_message_ja,
-                  "commands_applied": d.commands if d.should_change else None} for s, d in results]
+        reports = results.reports
+        units = []
+        for (s, d), report in zip(results, reports, strict=True):
+            applied = {COMMAND_FIELDS[k] for k in report["applied"]}
+            message = {"failed": "設定に失敗しました", "partial": "一部の設定に失敗しました",
+                       "unknown": "設定が届いたか分かりません", "unconfirmed": "状態の反映を確認できません",
+                       "skipped": "設定を見送りました", "interrupted": "設定を途中で中断しました",
+                       "no_change": "設定を変更しませんでした" if d.should_change else d.user_message_ja
+                       }.get(report["outcome"], d.user_message_ja)
+            units.append({"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
+                          "executed": report["written"] is True, "result": report,
+                          "reasoning": d.reasoning, "user_message": message, "commands_proposed": d.commands,
+                          "commands_applied": d.commands.model_dump(include=applied) if applied else None})
         if not results:
             raise ValueError("診断対象の機器がありません")
         snapshot, decision = results[0]
         # Top-level fields describe the first unit for single-aircon clients; `units` covers all of them.
         return {"snapshot": snapshot, "decision": decision, "executed": any(u["executed"] for u in units),
-                "reasoning": decision.reasoning,
+                "reasoning": decision.reasoning, "problem": any(r["problem"] for r in reports),
+                "result": reports[0], "commands_proposed": decision.commands,
                 "user_message": (f"{room}: " if room else "") + (" / ".join(f'{u["name"] or u["device_id"]}: {u["user_message"]}' for u in units)
-                if len(units) > 1 else decision.user_message_ja),
-                "commands_applied": decision.commands if decision.should_change else None, "units": units}
+                if len(units) > 1 else units[0]["user_message"]),
+                "commands_applied": units[0]["commands_applied"], "units": units}
