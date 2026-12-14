@@ -9,8 +9,8 @@ if [ ! -f /app/data/layout.json ] && [ -f /app/data/layout.example.json ]; then
     cp /app/data/layout.example.json /app/data/layout.json
 fi
 
-# 自動運転ループのインターバル（分、既定10分。0 で自動運転なし）
-INTERVAL=${AUTO_TUNE_INTERVAL_MINUTES:-10}
+# 自動運転ループのインターバル（分、既定30分。0 で自動運転なし）
+INTERVAL=${AUTO_TUNE_INTERVAL_MINUTES:-30}
 MOCK_FLAG=""
 if [ "${MOCK_MODE}" = "true" ] || [ "${MOCK_MODE}" = "1" ]; then
     MOCK_FLAG="--mock"

@@ -23,6 +23,8 @@ PERCENT = {"low": 25, "med": 37.5, "high": 62.5}
 DOMAINS = {"climate": "climate", "fan": "fan", "plasmacluster": "switch",
            "air_pollution": "binary_sensor", "illuminance": "binary_sensor",
            "outdoor_temperature": "sensor", "temperature": "sensor", "humidity": "sensor", "pm25": "sensor"}
+READ_TIMEOUT = 5
+CONFIRM_ATTEMPTS = 6
 
 
 def number(value):
@@ -36,14 +38,16 @@ def number(value):
 
 class HomeAssistantClient:
     def __init__(self, layout, url, token, *, transport=None, modes_path=None,
-                 poll_interval=5, confirm_timeout=30):
-        if not url.strip() or not token.strip():
+                 poll_interval=5, confirm_attempts=CONFIRM_ATTEMPTS, read_timeout=READ_TIMEOUT):
+        url, token = (url or "").strip(), (token or "").strip()
+        if not url or not token:
             raise ValueError("HA_URL と HA_TOKEN が必要です")
         self.entities = self.build_table(layout)
-        self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=5, transport=transport,
+        self.read_timeout = max(READ_TIMEOUT, read_timeout)
+        self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=self.read_timeout, transport=transport,
                                  headers={"Authorization": f"Bearer {token}"})
         self.poll_interval = poll_interval
-        self.confirm_timeout = confirm_timeout
+        self.confirm_attempts = confirm_attempts
         self.lock = threading.Lock()
         self.path = Path(modes_path or PROJECT_ROOT / "data/ha_last_modes.json")
         self.modes = {}
@@ -103,8 +107,9 @@ class HomeAssistantClient:
         if response.status_code == 401:
             logger.warning("HA のトークンが無効です")
 
-    def _get(self, entity, timeout=5):
-        response = self.http.get("states/" + entity, timeout=timeout)
+    def _get(self, entity, timeout=None):
+        effective = self.read_timeout if timeout is None else max(READ_TIMEOUT, timeout)
+        response = self.http.get("states/" + entity, timeout=effective)
         self._auth(response)
         response.raise_for_status()
         data = response.json()
@@ -122,7 +127,7 @@ class HomeAssistantClient:
             raise ValueError(f"{entity} の測定時刻が範囲外です")
         return stamp
 
-    def _read(self, entity, timeout=5):
+    def _read(self, entity, timeout=None):
         data = self._get(entity, timeout)
         return data.get("state"), data.get("attributes") or {}, self._timestamp(entity, data)
 
@@ -212,28 +217,23 @@ class HomeAssistantClient:
                 if response.status_code == 200:
                     return "applied"
                 return "failed" if 400 <= response.status_code < 500 else "unknown"
-            except httpx.ConnectError:
+            except (httpx.ConnectError, httpx.ConnectTimeout):
                 if attempt:
                     return "failed"
             except httpx.HTTPError:
                 return "unknown"
 
     def _confirm(self, entity, expected):
-        deadline = time.monotonic() + self.confirm_timeout
-        # 短い試験用の期限でも、最後の照会に時間を残す。
-        margin = min(0.05, self.poll_interval / 2)
-        while (remaining := deadline - time.monotonic()) > 0:
-            time.sleep(min(self.poll_interval, max(0, remaining - margin)))
+        for _ in range(self.confirm_attempts):
+            time.sleep(self.poll_interval)
             try:
-                state, _, _ = self._read(entity, min(5, max(0.001, deadline - time.monotonic())))
+                state, _, _ = self._read(entity, self.read_timeout)
                 if state == expected:
                     if entity.startswith("climate.") and state != "off":
                         self._remember(entity, "fan" if state == "fan_only" else state)
                     return True
             except (httpx.HTTPError, ValueError):
                 pass
-            if remaining <= self.poll_interval + margin:
-                break
         logger.warning("HA の %s が要求した状態になったことを確認できません", entity)
         return False
 

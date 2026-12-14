@@ -18,7 +18,7 @@ def create_summary_app(controller):
     async def summary():
         now = datetime.now(JST)
         enabled = controller.auto_control_enabled
-        last = controller.last_cycle if enabled else controller.last_read_cycle
+        last = max((t for t in (controller.last_cycle, controller.last_read_cycle) if t is not None), default=None)
         alive = last is not None and now - last < timedelta(minutes=2 * controller.cycle_minutes)
         units = []
         for device in controller.aggregator.layout.devices:
@@ -51,9 +51,37 @@ async def serve(app, host, port):
     ui = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
     summary = SummaryServer(uvicorn.Config(create_summary_app(app.state.controller),
                                            host=settings.web_summary_host, port=settings.web_summary_port))
-    task = asyncio.create_task(summary.serve())
+    async def run(server):
+        # uvicorn は起動に失敗すると SystemExit を投げる。タスクの外へ抜けないよう、通常の例外に変える。
+        try:
+            return await server.serve()
+        except SystemExit as e:
+            raise RuntimeError(f"待受の起動に失敗しました（終了コード {e.code}）") from e
+
+    ui_task = asyncio.create_task(run(ui))
+    summary_task = asyncio.create_task(run(summary))
+    done, pending = set(), {ui_task, summary_task}
+    normal_exit = False
     try:
-        await ui.serve()
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        normal_exit = ui_task in done and summary_task not in done and ui.started and ui.should_exit
     finally:
+        ui.should_exit = True
         summary.should_exit = True
-        await task
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=10)
+            except asyncio.TimeoutError:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise
+    for task in (summary_task, ui_task):
+        if task in done and not task.cancelled() and (exc := task.exception()) is not None:
+            raise exc
+    if not normal_exit:
+        raise RuntimeError("待受が終了しました")

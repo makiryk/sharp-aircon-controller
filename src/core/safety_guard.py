@@ -42,7 +42,10 @@ class SafetyGuard:
         current = current_aircon.target_temperature
         if target is not None:
             bounds = self.heat_temp_range if mode == "heat" else self.cool_temp_range
-            if current is None:
+            if not current_aircon.mode_known and command.mode in (None, "keep"):
+                target = None
+                result.reasoning += "。現在の運転モードが不明のため温度は変更しません"
+            elif current is None:
                 # No reference for a ±1℃ step (e.g. auto mode reports B3 as undefined). Only an explicit
                 # switch to cool/heat may carry an absolute setting, clamped to the safe range.
                 if command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode:

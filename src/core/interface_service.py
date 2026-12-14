@@ -201,8 +201,9 @@ class InterfaceService:
                 else:
                     snapshots = await self.controller.aggregator.collect_snapshots()
                     snapshot = next((s for s in snapshots if s.air_purifier
-                        and (device.ip_address or settings.sharp_air_purifier_ip) ==
-                            (s.air_purifier.ip_address or settings.sharp_air_purifier_ip)), None)
+                        and (not ha or device.ip_address is not None)
+                        and (device.ip_address if ha else (device.ip_address or settings.sharp_air_purifier_ip)) ==
+                            (s.air_purifier.ip_address if ha else (s.air_purifier.ip_address or settings.sharp_air_purifier_ip))), None)
                     if snapshot is None:
                         raise ValueError(f"指定された部屋の機器の状態を取得できません: {room}")
             purifier_change = any((command.air_purifier_airflow, command.purifier_humidification, command.purifier_mode))

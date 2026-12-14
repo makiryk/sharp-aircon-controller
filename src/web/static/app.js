@@ -5,7 +5,7 @@ const canvas = $('floor-map'), ctx = canvas.getContext('2d');
 let layout, snapshot, selected, dragging, viewport, dirty = false, heatDirty = true;
 const heat = document.createElement('canvas'), heatCtx = heat.getContext('2d');
 let noticeTimer;
-const modes = {other:'おまかせ',cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動',horizontal:'水平',lower:'下向き',upper:'上向き',silent:'静音',low:'弱',med:'中',high:'強'};
+const modes = {other:'おまかせ',unknown:'不明',cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動',horizontal:'水平',lower:'下向き',upper:'上向き',silent:'静音',low:'弱',med:'中',high:'強'};
 const fmt = n => Number.isFinite(n) ? n.toFixed(1) : '—';
 // ---- 表示モードと高さの共通定義（2D / 2.5D 鳥瞰 / 3D 空間で共有） ----
 let viewMode='2d';
@@ -325,7 +325,7 @@ function airconPicker(){let sel=$('aircon-select');if(!sel){sel=document.createE
 let lastStatus=null,lastSynced='';
 function syncAirconSelect(d){const sel=$('aircon-select');if(!sel)return;const id=d.device_id||d.id;if([...sel.options].some(o=>o.value===id)&&sel.value!==id){sel.value=id;lastStatus&&updateStatus(lastStatus);}}
 // 手動操作フォームを対象エアコンの現在値に合わせる（変化があったときだけ。入力途中の値を3秒ごとに潰さない）
-function syncControlForm(unit,id){if(!unit)return;const direction=$('control-form').elements.air_direction;const supported=unit.air_direction!=null;direction.disabled=!supported;let unsupported=direction.querySelector('[data-unsupported]');if(!supported&&!unsupported){unsupported=document.createElement('option');unsupported.value='';unsupported.textContent='非対応';unsupported.dataset.unsupported='true';direction.prepend(unsupported);}if(supported&&unsupported)unsupported.remove();const vals={power:unit.is_on?'on':'off',mode:unit.operation_mode,target_temperature:unit.target_temperature||26,air_volume:unit.air_volume||'auto',air_direction:supported?unit.air_direction:''};const key=id+'|'+JSON.stringify(vals);if(key===lastSynced)return;lastSynced=key;const form=$('control-form');for(const [name,v]of Object.entries(vals)){const el=form.elements[name];if(!el||v==null)continue;if(el.tagName==='SELECT'&&![...el.options].some(o=>o.value===String(v))){if(name==='mode')el.value='keep';continue;}el.value=v;}}
+function syncControlForm(unit,id){if(!unit)return;const direction=$('control-form').elements.air_direction;const supported=unit.air_direction!=null;direction.disabled=!supported;let unsupported=direction.querySelector('[data-unsupported]');if(!supported&&!unsupported){unsupported=document.createElement('option');unsupported.value='';unsupported.textContent='非対応';unsupported.dataset.unsupported='true';direction.prepend(unsupported);}if(supported&&unsupported)unsupported.remove();const vals={power:unit.is_on?'on':'off',mode:unit.mode_known===false?'keep':unit.operation_mode,target_temperature:unit.target_temperature||26,air_volume:unit.air_volume||'auto',air_direction:supported?unit.air_direction:''};const key=id+'|'+JSON.stringify(vals);if(key===lastSynced)return;lastSynced=key;const form=$('control-form');for(const [name,v]of Object.entries(vals)){const el=form.elements[name];if(!el||v==null)continue;if(el.tagName==='SELECT'&&![...el.options].some(o=>o.value===String(v))){if(name==='mode')el.value='keep';continue;}el.value=v;}}
 let autoControlEnabled, autoControlPending=false, autoControlRevision=0;
 function syncAutoControl(enabled){
   if(typeof enabled!=='boolean')return;
@@ -346,7 +346,7 @@ $('auto-control').onchange=async()=>{
 async function pollAutoControl(){const revision=autoControlRevision;try{const result=await api('/api/ai/control');if(!autoControlPending&&revision===autoControlRevision)syncAutoControl(result.enabled);}catch{}}
 function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=true;const s=snapshot,a=airconPicker();syncControlForm(a,$('aircon-select')?.value||'');$('human-temp').textContent=fmt(s.human_zone_temp);$('human-humidity').textContent=`${fmt(s.human_zone_humidity)}%`;$('stratification').textContent=`${fmt(s.vertical_temp_diff)}℃`;$('di').textContent=fmt(s.human_zone_di);showOutdoor(s.outdoor_weather);$('power').textContent=a.stale?'OFF (未接続)':(a.is_on?'ON':'OFF');
   $('purifier-humidity-state').textContent='加湿状態: '+(s.air_purifier?.stale?'未接続':s.air_purifier?.humidifying==null?'不明':s.air_purifier.humidifying?'ON':'OFF');
-  const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['プラズマクラスター',a.plasmacluster==null?'不明':a.plasmacluster?'ON':'OFF'],['状態',a.stale?'未接続 (オフライン)':'通信正常'],['モード',modes[a.operation_mode]||a.operation_mode],['設定温度',a.target_temperature!=null?`${fmt(a.target_temperature)}℃`:'--'],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
+  const dl=$('aircon-state');dl.replaceChildren();for(const [label,value]of [['プラズマクラスター',a.plasmacluster==null?'不明':a.plasmacluster?'ON':'OFF'],['状態',a.stale?'未接続 (オフライン)':'通信正常'],['モード',a.mode_known===false?'不明':(modes[a.operation_mode]||a.operation_mode)],['設定温度',a.target_temperature!=null?`${fmt(a.target_temperature)}℃`:'--'],['風量',modes[a.air_volume]||a.air_volume],['風向',modes[a.air_direction]||a.air_direction],['吸込温度',`${fmt(a.internal_temperature)}℃`]]){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;dl.append(dt,dd);}
   // 複数台では選択中の機器の判断だけを出す（他の機器の判断を取り違えない）。単一台は従来どおり。
   const multi=configuredAircons()>1,dec=multi?data.decisions?.[a?.device_id]:(data.decision||(a&&data.decisions?.[a.device_id]));
   if(dec){$('ai-message').textContent=dec.user_message_ja;$('ai-reasoning').textContent=dec.reasoning;}
@@ -363,7 +363,7 @@ function showWriteResult(r){
   details.push(r.confirmed===null?'読み戻しなし':r.confirmed?'反映確認済み':'反映未確認');
   notice(r.message+'（'+details.join('、')+'）',!r.success);
 }
-$('control-form').elements.mode.title='HA 経由で停止中にモードを指定するときは電源オンも指定してください';
+{const note='HA 経由で停止中にモードだけを指定して起動することはできません。起動するときは電源 ON も指定してください';const form=$('control-form');form.elements.mode.title=note;const hint=document.createElement('small');hint.className='muted field-note';hint.id='mode-stop-hint';hint.textContent=note;form.querySelector('.fields').append(hint);}
 async function featureControl(button,feature,value){await busy(button,async()=>{const id=feature==='plasmacluster'?$('aircon-select')?.value:null;const result=await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),{[feature]:value});showWriteResult(result);await poll();});}
 document.querySelectorAll('[data-feature]').forEach(button=>button.onclick=()=>featureControl(button,button.dataset.feature,button.dataset.value));
 $('apply-purifier-mode').onclick=e=>featureControl(e.currentTarget,'purifier_mode',$('purifier-mode').value);
@@ -521,8 +521,10 @@ async function pollLoop(){await poll();setTimeout(pollLoop,3000);}
 // ================= 判断の記録（提案 → レビュー → 操作。docs/ai_decision_spec.md 5.6） =================
 const REVIEW_LABELS={ok:'レビュー済み',skipped:'レビューなし',failed:'レビュー失敗',limit:'上限で停止',limit_month:'月の上限で停止',no_key:'キー未設定',stale_state:'手動操作を優先'};
 const VERDICT_LABELS={approve:'承認',modify:'修正',reject:'見送り'};
+const OUTCOME_LABELS={partial:'一部失敗',unknown:'到達不明',unconfirmed:'反映未確認',interrupted:'途中中断',failed:'操作失敗',error:'エラー'};
 function deviceName(id){return (layout?.devices||[]).find(d=>d.id===id)?.name||id||'エアコン';}
 function commandText(c){if(!c)return '';const v=k=>c[k]!=null&&c[k]!=='keep'?c[k]:null,parts=[];if(v('power')==='on')parts.push('電源ON');if(v('power')==='off')parts.push('電源OFF');if(v('mode'))parts.push({cool:'冷房',heat:'暖房',dry:'除湿',fan:'送風',auto:'自動'}[c.mode]||c.mode);if(v('target_temperature')!=null)parts.push(`${c.target_temperature}℃`);if(v('air_volume'))parts.push(`風量${c.air_volume}`);if(v('air_direction'))parts.push(`風向${c.air_direction}`);if(v('plasmacluster'))parts.push(`プラズマクラスター${c.plasmacluster==='on'?'ON':'OFF'}`);if(v('air_purifier_airflow'))parts.push(`清浄機の風量${c.air_purifier_airflow}`);if(v('purifier_humidification'))parts.push(`加湿${c.purifier_humidification==='on'?'ON':'OFF'}`);if(v('purifier_mode'))parts.push(`清浄機${c.purifier_mode}`);return parts.join('・');}
+function decisionActionText(r){const cmd=commandText(r.commands),label=OUTCOME_LABELS[r.outcome];if(label)return cmd?`${label}: ${cmd}`:label;return r.written?`操作: ${cmd||'実行'}`:'操作なし';}
 function decisionItem(r){
   const li=document.createElement('li'),head=document.createElement('div'),flow=document.createElement('div'),msg=document.createElement('p');
   const time=r.ts?new Date(r.ts).toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
@@ -530,10 +532,12 @@ function decisionItem(r){
   const steps=[];
   if(r.proposal){const p=r.proposal;steps.push(`提案: ${p.should_change&&commandText(p.commands)||'変更なし'}${p.uncertain||p.triggers?.length?'（迷い）':''}`);}
   if(r.review){const v=r.review;steps.push(`${REVIEW_LABELS[v.status]||v.status}${v.verdict?`: ${VERDICT_LABELS[v.verdict]||v.verdict}`:''}`);}
-  steps.push(r.written?`操作: ${commandText(r.commands)||'実行'}`:'操作なし');
+  steps.push(decisionActionText(r));
   flow.className='decision-flow';flow.textContent=steps.join(' → ');
   msg.className='muted';msg.textContent=r.message_ja||(r.error?'機器の操作に失敗しました':r.reasoning||'');
-  li.classList.toggle('written',!!r.written);li.append(head,flow,msg);return li;
+  li.classList.toggle('written',r.outcome?r.outcome==='written':!!r.written);
+  li.classList.toggle('outcome-issue',Boolean(OUTCOME_LABELS[r.outcome]));
+  li.append(head,flow,msg);return li;
 }
 // A calm room that needs nothing is not "idle": count only cycles that wanted a change (or hesitated) and did not write.
 function wanted(r){return !!r.proposal&&(r.proposal.should_change||r.proposal.uncertain||(r.proposal.triggers||[]).length>0);}

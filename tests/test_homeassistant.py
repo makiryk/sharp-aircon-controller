@@ -1,22 +1,29 @@
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from src import cli
 from src.adapters.homeassistant.client import HomeAssistantClient
 from src.config import settings
 from src.core.aggregator import ClimateAggregator
 from src.core.ai_engine import GeminiDecisionEngine
 from src.core.interface_service import InterfaceService, device_client
+from src.core.review_engine import ReviewOutcome
+from src.core.safety_guard import SafetyGuard
 from src.core.scheduler import AutoAirconController
 from src.core.write_result import PREVIOUS, STOPPED, WriteResult, classify
 from src.domain.aircon import AirconControlCommand
 from src.domain.layout import FloorMapLayout
+from src.web import summary as summary_mod
 from src.web.app import create_app
 from src.web.summary import create_summary_app
+from tests.test_review import fake_review
 from tests.test_safety_guard import decision
 from tests.test_season import run_with, winter
 
@@ -26,21 +33,30 @@ def stamp(seconds=0):
 
 
 class HA:
-    def __init__(self, path):
+    def __init__(self, path, token="secret"):
         self.path = path
+        self.token = token
         self.layout = FloorMapLayout(devices=[
             dict(id="ac", type="sharp_aircon", name="居間", x=1, y=1, ip_address="127.0.0.1",
                  ha_entities=dict(climate="climate.a", outdoor_temperature="sensor.out", plasmacluster="switch.p")),
             dict(id="ap", type="sharp_air_purifier", name="空清", x=2, y=1, ip_address="127.0.0.2",
                  ha_entities=dict(fan="fan.a", temperature="sensor.t", humidity="sensor.h",
                                   air_pollution="binary_sensor.d"))])
-        self.data = {key: dict(state=value, last_reported=stamp(), attributes={}) for key, value in
-                     {"climate.a": "off", "fan.a": "on", "sensor.t": "24", "sensor.h": "45",
-                      "sensor.out": "10", "switch.p": "off", "binary_sensor.d": "off"}.items()}
+        now = stamp()
+        self.data = {
+            key: dict(entity_id=key, state=value, last_changed=now, last_updated=now, last_reported=now,
+                      attributes={}, context=dict(id="ctx1", parent_id=None, user_id=None))
+            for key, value in
+            {"climate.a": "off", "fan.a": "on", "sensor.t": "24", "sensor.h": "45",
+             "sensor.out": "10", "switch.p": "off", "binary_sensor.d": "off"}.items()
+        }
         self.ac = self.data["climate.a"]
         self.ac["attributes"] = dict(current_temperature=24, temperature=21, fan_mode="level_4")
         self.posts = []
+        self.gets = []
         self.responses = []
+        self.get_responses = []
+        self.last_post_body = None
         self.reflect = True
         self.client = self.connect()
         self.agg = ClimateAggregator(self.layout, self.client, Mock())
@@ -48,16 +64,25 @@ class HA:
         self.ctl = AutoAirconController(self.agg, self.ai, None, self.client)
         self.service = InterfaceService(self.ctl)
 
-    def connect(self):
-        return HomeAssistantClient(self.layout, "http://test", "secret", transport=httpx.MockTransport(self.handle),
-                                   modes_path=self.path, poll_interval=0.001, confirm_timeout=0.02)
+    def connect(self, url="http://test", token=None, **kwargs):
+        kwargs.setdefault("poll_interval", 0.001)
+        return HomeAssistantClient(self.layout, url, self.token if token is None else token,
+                                   transport=httpx.MockTransport(self.handle), modes_path=self.path, **kwargs)
 
     def handle(self, request):
-        assert request.headers["authorization"] == "Bearer secret"
+        assert request.headers["authorization"] == f"Bearer {self.token}"
         path = request.url.path
         if request.method == "GET":
             assert path.startswith("/api/states/")
             key = path.split("/")[-1]
+            self.gets.append((key, request.extensions.get("timeout")))
+            if self.get_responses:
+                resp = self.get_responses.pop(0)
+                if isinstance(resp, Exception):
+                    raise resp
+                if isinstance(resp, httpx.Response):
+                    return resp
+                return httpx.Response(resp, json=self.data[key] if resp == 200 and key in self.data else {})
             return httpx.Response(200, json=self.data[key]) if key in self.data else httpx.Response(404)
         body = json.loads(request.content)
         service = path.removeprefix("/api/services/")
@@ -65,12 +90,40 @@ class HA:
         code = self.responses.pop(0) if self.responses else 200
         if isinstance(code, Exception):
             raise code
+        if isinstance(code, httpx.Response):
+            return code
+        changed = []
         if self.reflect and code == 200:
-            if service.startswith("climate/") and service in ("climate/set_hvac_mode", "climate/turn_off"):
-                self.ac["state"] = body.get("hvac_mode", "off")
-            if service == "fan/turn_on":
-                self.data["fan.a"]["state"] = "on"
-        return httpx.Response(code, json=[])
+            entity = body.get("entity_id")
+            if service in ("climate/set_hvac_mode", "climate/turn_off") and entity in self.data:
+                self.data[entity]["state"] = body.get("hvac_mode", "off")
+                self.data[entity]["last_reported"] = stamp()
+                changed.append(self.data[entity])
+            elif service == "climate/set_temperature" and entity in self.data:
+                self.data[entity]["attributes"]["temperature"] = body["temperature"]
+                self.data[entity]["last_reported"] = stamp()
+                changed.append(self.data[entity])
+            elif service == "climate/set_fan_mode" and entity in self.data:
+                self.data[entity]["attributes"]["fan_mode"] = body["fan_mode"]
+                self.data[entity]["last_reported"] = stamp()
+                changed.append(self.data[entity])
+            elif service in ("switch/turn_on", "switch/turn_off") and entity in self.data:
+                self.data[entity]["state"] = "on" if service.endswith("on") else "off"
+                self.data[entity]["last_reported"] = stamp()
+                changed.append(self.data[entity])
+            elif service in ("fan/turn_on", "fan/set_percentage", "fan/set_preset_mode") and entity in self.data:
+                fan = self.data[entity]
+                if service == "fan/turn_on":
+                    fan["state"] = "on"
+                if "percentage" in body:
+                    fan["attributes"]["percentage"] = body["percentage"]
+                    fan["attributes"]["preset_mode"] = None
+                if "preset_mode" in body:
+                    fan["attributes"]["preset_mode"] = body["preset_mode"]
+                fan["last_reported"] = stamp()
+                changed.append(fan)
+        self.last_post_body = changed if code == 200 else None
+        return httpx.Response(code, json=changed if code == 200 else {})
 
 
 @pytest.fixture
@@ -157,9 +210,14 @@ def test_validate_before_post(ha, bad):
 def test_freshness(ha):
     del ha.data["sensor.out"]
     ha.data["switch.p"]["state"] = "unknown"
+    # last_updated が古くても last_reported が新しければ stale にならない
+    ha.ac["last_updated"] = stamp(-3600)
+    ha.ac["last_reported"] = stamp()
     state = ha.client.get_aircon_state(AC)
     assert not state.stale and state.plasmacluster is None and state.outdoor_temperature is None
     assert state.air_volume == "med" and state.ip_address == AC
+    # 逆に last_updated が新しくても last_reported が古ければ鮮度切れ
+    ha.ac["last_updated"] = stamp()
     for seconds in (-900, 61):
         ha.ac["last_reported"] = stamp(seconds)
         with pytest.raises(ValueError):
@@ -195,8 +253,16 @@ def test_fan(ha):
         assert ha.client.set_air_purifier_state(AP, volume).confirmed
         field = "preset_mode" if volume == "auto" else "percentage"
         assert ha.posts[-1] == ("fan/turn_on", {"entity_id": "fan.a", field: value})
+        assert isinstance(ha.last_post_body, list) and ha.last_post_body[0]["entity_id"] == "fan.a"
+        assert ha.client.get_air_purifier_state(AP).air_volume == volume
         assert ha.client.set_air_purifier_state(AP, volume).confirmed is None
         assert ha.posts[-1][0] == "fan/set_" + field
+        assert ha.client.get_air_purifier_state(AP).air_volume == volume
+    fan["attributes"] = {"preset_mode": "auto", "percentage": 62.5}
+    assert ha.client.get_air_purifier_state(AP).air_volume == "auto"
+    for percentage in (0, None, 101):
+        fan["attributes"] = {"preset_mode": None, "percentage": percentage}
+        assert ha.client.get_air_purifier_state(AP).air_volume == "auto"
     for kw in [dict(mode="auto"), dict(humidification="on"), dict(volume="silent")]:
         with pytest.raises(ValueError):
             ha.client.set_air_purifier_state(AP, **kw)
@@ -278,6 +344,8 @@ async def test_purifier_exception(ha):
     assert record["applied"] == ["volume"] and record["written"] == "partial"
     assert record["failed"] == ["purifier.volume"]
     assert "ac" in ha.ctl.last_change_times and not ha.ctl.last_mode_change_times
+    assert ha.ctl.units["ac"]["outcome"] == "partial" and ha.ctl.units["ac"]["problem"] is True
+    assert ha.ctl.units["ap"]["outcome"] == "error" and ha.ctl.units["ap"]["problem"] is True
 
 
 async def test_summary(ha):
@@ -405,3 +473,404 @@ def test_retry_rechecks_still_ok(ha):
     result = ha.client.set_aircon_state(AC, temp=23, volume="med", still_ok=iter([True, False]).__next__)
     assert result.dropped == {"temp": STOPPED, "volume": STOPPED}
     assert len(ha.posts) == 1 and classify(result) == ("skipped", False, False)
+
+
+def test_connect_timeout_retried_and_failed_while_post_timeouts_unknown(ha):
+    ha.responses = [httpx.ConnectTimeout("接続遅延"), 200]
+    res = ha.client.set_aircon_state(AC, temp=23)
+    assert res.applied == ["temp"] and not res.failed and not res.unknown and len(ha.posts) == 2
+
+    ha.posts.clear()
+    ha.responses = [httpx.ConnectTimeout("接続遅延")] * 2
+    res = ha.client.set_aircon_state(AC, temp=23)
+    assert res.failed == ["temp"] and not res.unknown and len(ha.posts) == 2
+
+    for exc in (httpx.ReadTimeout("応答遅延"), httpx.WriteTimeout("送信遅延")):
+        ha.posts.clear()
+        ha.responses = [exc]
+        res = ha.client.set_aircon_state(AC, temp=23)
+        assert res.unknown == ["temp"] and not res.failed and len(ha.posts) == 1
+
+
+def test_confirm_polls_six_times_with_read_timeout_floor(ha):
+    default_client = HomeAssistantClient(ha.layout, "http://test", "secret",
+                                         transport=httpx.MockTransport(ha.handle), modes_path=ha.path)
+    assert default_client.poll_interval == 5 and default_client.confirm_attempts == 6
+    assert default_client.read_timeout == 5
+
+    client = ha.connect(poll_interval=0.001, read_timeout=0.05)
+    ha.reflect = False
+    ha.gets.clear()
+    res = client.set_aircon_state(AC, mode="heat")
+    assert res.confirmed is False
+    assert len(ha.gets) == 6
+    for entity, timeout in ha.gets:
+        assert entity == "climate.a"
+        assert timeout["read"] >= 5 and timeout["connect"] >= 5
+
+
+def test_401_non_json_body(ha, caplog):
+    ha.get_responses = [httpx.Response(401, text="401: Unauthorized", headers={"content-type": "text/plain"})]
+    with caplog.at_level("WARNING", logger="src.adapters.homeassistant.client"):
+        with pytest.raises(httpx.HTTPStatusError):
+            ha.client.get_aircon_state(AC)
+    assert "トークンが無効" in caplog.text
+
+    caplog.clear()
+    ha.responses = [httpx.Response(401, text="401: Unauthorized", headers={"content-type": "text/plain"})]
+    with caplog.at_level("WARNING", logger="src.adapters.homeassistant.client"):
+        res = ha.client.set_aircon_state(AC, temp=23)
+    assert res.failed == ["temp"]
+    assert "トークンが無効" in caplog.text
+
+
+def test_summary_loop_alive_uses_newer_of_cycle_and_read_cycle(ha):
+    client = TestClient(create_summary_app(ha.ctl))
+    now = datetime.now(timezone.utc)
+    stale = now - timedelta(minutes=2 * ha.ctl.cycle_minutes + 1)
+
+    ha.ctl.set_auto_control(True)
+    ha.ctl.last_cycle, ha.ctl.last_read_cycle = now, None
+    ha.ctl.set_auto_control(False)
+    assert client.get("/api/summary").json()["loop_alive"] is True
+
+    ha.ctl.last_cycle, ha.ctl.last_read_cycle = stale, now
+    ha.ctl.set_auto_control(True)
+    assert client.get("/api/summary").json()["loop_alive"] is True
+
+    ha.ctl.last_cycle, ha.ctl.last_read_cycle = stale, stale
+    assert client.get("/api/summary").json()["loop_alive"] is False
+
+
+async def test_problem_clears_on_healthy_cycle_and_preserves_same_cycle_problem(ha, monkeypatch):
+    monkeypatch.setattr(settings, "review_enabled", False)
+    ha.ac["state"] = "heat"
+
+    ha.ai.evaluate_climate.return_value = decision(air_volume="high", air_purifier_airflow="med")
+    orig_set_purifier = ha.client.set_air_purifier_state
+    ha.client.set_air_purifier_state = Mock(side_effect=OSError("通信失敗"))
+    with pytest.raises(OSError):
+        await ha.ctl.run_once(force=True)
+    assert ha.ctl.units["ap"]["outcome"] == "error" and ha.ctl.units["ap"]["problem"] is True
+    assert ha.ctl.units["ac"]["outcome"] == "partial" and ha.ctl.units["ac"]["problem"] is True
+
+    ha.client.set_air_purifier_state = orig_set_purifier
+    no_change = decision()
+    no_change.should_change = False
+    ha.ai.evaluate_climate.return_value = no_change
+    await ha.ctl.run_once(force=True)
+    assert ha.ctl.units["ap"]["problem"] is False
+    assert ha.ctl.units["ac"]["problem"] is False
+
+    ha.ai.evaluate_climate.return_value = decision(air_purifier_airflow="high")
+    ha.responses = [400]
+    await ha.ctl.run_once(force=True)
+    assert ha.ctl.units["ap"]["outcome"] == "failed" and ha.ctl.units["ap"]["problem"] is True
+    assert ha.ctl.units["ac"]["outcome"] == "failed" and ha.ctl.units["ac"]["problem"] is True
+
+    ha.ctl.set_auto_control(False)
+    stop = asyncio.Event()
+
+    async def stop_after_one(awaitable, timeout):
+        awaitable.close()
+        stop.set()
+
+    monkeypatch.setattr("src.core.scheduler.asyncio.wait_for", stop_after_one)
+    await ha.ctl.start_loop(1, stop)
+    assert ha.ctl.units["ap"]["problem"] is False
+    assert ha.ctl.units["ac"]["problem"] is False
+
+
+async def test_write_exception_not_overwritten_by_decision_error_in_review(ha, monkeypatch):
+    monkeypatch.setattr(settings, "review_enabled", True)
+    ha.ac["state"] = "heat"
+    ha.ai.evaluate_climate.return_value = decision(air_volume="high", air_purifier_airflow="med")
+    ha.ctl.review_engine = fake_review()
+    ha.client.set_air_purifier_state = Mock(side_effect=OSError("通信失敗"))
+    with pytest.raises(OSError):
+        await ha.ctl.run_once(automatic=True)
+    assert ha.ctl.units["ac"]["outcome"] == "partial" and ha.ctl.units["ac"]["problem"] is True
+    assert ha.ctl.units["ap"]["outcome"] == "error" and ha.ctl.units["ap"]["problem"] is True
+
+
+async def test_summary_serve_stops_other_and_raises(ha, monkeypatch):
+    app = create_app(ha.ctl)
+
+    def make_server(behavior):
+        class FakeServer:
+            instances = []
+
+            def __init__(self, config):
+                self.config = config
+                self.started = False
+                self.should_exit = False
+                self.exited = False
+                FakeServer.instances.append(self)
+
+            async def serve(self):
+                try:
+                    return await behavior(self)
+                finally:
+                    self.exited = True
+
+        return FakeServer
+
+    async def wait_exit(self):
+        self.started = True
+        while not self.should_exit:
+            await asyncio.sleep(0.005)
+
+    async def fail_bind(self):
+        raise OSError("port 8001 in use")
+
+    ui_cls, sum_cls = make_server(wait_exit), make_server(fail_bind)
+    monkeypatch.setattr(summary_mod.uvicorn, "Server", ui_cls)
+    monkeypatch.setattr(summary_mod, "SummaryServer", sum_cls)
+    with pytest.raises(OSError, match="8001"):
+        await summary_mod.serve(app, "127.0.0.1", 8000)
+    assert ui_cls.instances[-1].should_exit and ui_cls.instances[-1].exited
+
+    async def exit_early(self):
+        return None
+
+    ui_cls, sum_cls = make_server(wait_exit), make_server(exit_early)
+    monkeypatch.setattr(summary_mod.uvicorn, "Server", ui_cls)
+    monkeypatch.setattr(summary_mod, "SummaryServer", sum_cls)
+    with pytest.raises(RuntimeError):
+        await summary_mod.serve(app, "127.0.0.1", 8000)
+    assert ui_cls.instances[-1].should_exit and ui_cls.instances[-1].exited
+
+    async def fail_ui(self):
+        raise SystemExit(1)
+
+    ui_cls, sum_cls = make_server(fail_ui), make_server(wait_exit)
+    monkeypatch.setattr(summary_mod.uvicorn, "Server", ui_cls)
+    monkeypatch.setattr(summary_mod, "SummaryServer", sum_cls)
+    with pytest.raises(RuntimeError, match="起動に失敗"):
+        await summary_mod.serve(app, "127.0.0.1", 8000)
+    assert sum_cls.instances[-1].should_exit and sum_cls.instances[-1].exited
+
+    async def graceful_ui(self):
+        self.started = True
+        await asyncio.sleep(0.01)
+        self.should_exit = True
+
+    ui_cls, sum_cls = make_server(graceful_ui), make_server(wait_exit)
+    monkeypatch.setattr(summary_mod.uvicorn, "Server", ui_cls)
+    monkeypatch.setattr(summary_mod, "SummaryServer", sum_cls)
+    await summary_mod.serve(app, "127.0.0.1", 8000)
+    assert sum_cls.instances[-1].should_exit and sum_cls.instances[-1].exited
+
+
+async def test_decision_log_records_unknown_mode_when_mode_unknown(ha, monkeypatch):
+    monkeypatch.setattr(settings, "review_enabled", False)
+    no_change = decision()
+    no_change.should_change = False
+    ha.ai.evaluate_climate.return_value = no_change
+    await ha.ctl.run_once()
+    record = json.loads((ha.path.parent / "log").read_text(encoding="utf-8"))
+    assert record["state"]["mode"] == "unknown"
+
+
+@pytest.mark.parametrize("mode", [None, "keep"])
+def test_safety_guard_blocks_temp_when_mode_unknown(ha, mode):
+    state = ha.client.get_aircon_state(AC)
+    assert not state.mode_known
+    result = SafetyGuard().filter_decision(decision(mode=mode, target_temperature=22), state, None, force=True)
+    assert result.commands.target_temperature is None
+    assert not result.should_change
+    assert "運転モードが不明" in result.reasoning
+
+    explicit = SafetyGuard().filter_decision(decision(mode="heat", target_temperature=30), state, None, force=True)
+    assert explicit.commands.mode == "heat" and explicit.commands.target_temperature == 24
+    assert explicit.should_change
+
+
+async def test_scheduler_guard_delegates_unknown_mode_temp_to_safety_guard(ha):
+    snap = (await ha.agg.collect_snapshots())[0]
+    snap.aircon.is_on = True
+    assert not snap.aircon.mode_known
+    guarded, _ = ha.ctl._guard(decision(target_temperature=22), snap, "ac", force=True)
+    assert guarded.commands.target_temperature is None
+    assert not guarded.should_change
+    assert "運転モードが不明" in guarded.reasoning
+
+
+async def test_review_outcomes_in_log_and_summary(ha, monkeypatch):
+    monkeypatch.setattr(settings, "review_enabled", True)
+    monkeypatch.setattr("src.core.scheduler.is_sleep_time", lambda dt=None: False)
+    ha.ctl.safety_guard.min_change_interval_seconds = 0
+    ha.ctl.safety_guard.min_mode_change_interval_seconds = 0
+    summary_client = TestClient(create_summary_app(ha.ctl))
+    log_path = ha.path.parent / "log"
+
+    def last_record():
+        return json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
+
+    def summary_ac():
+        return summary_client.get("/api/summary").json()["units"][0]
+
+    # 1. partial
+    ha.ac["state"] = "heat"
+    ha.data["sensor.out"]["state"] = "28"
+    ha.ai.evaluate_climate.return_value = decision(mode="cool", target_temperature=25, air_volume="low")
+    ha.ctl.review_engine = fake_review()
+    ha.responses = [200, 400]
+    await ha.ctl.run_once(automatic=True)
+    rec, unit = last_record(), summary_ac()
+    assert rec["outcome"] == "partial" and rec["written"] == "partial"
+    assert rec["applied"] == ["mode"] and rec["failed"] == ["temp"] and rec["dropped"] == {"volume": PREVIOUS}
+    assert unit["outcome"] == "partial" and unit["problem"] is True
+
+    # 2. unknown
+    ha.ctl._last_control_snapshots.clear()
+    ha.ac["state"] = "heat"
+    ha.ai.evaluate_climate.return_value = decision(target_temperature=22)
+    ha.ctl.review_engine = fake_review()
+    ha.responses = [httpx.ReadTimeout("遅延")]
+    await ha.ctl.run_once(automatic=True)
+    rec, unit = last_record(), summary_ac()
+    assert rec["outcome"] == "unknown" and rec["written"] == "unknown" and rec["unknown"] == ["temp"]
+    assert unit["outcome"] == "unknown" and unit["problem"] is True
+
+    # 3. skipped (stopped inside set_aircon_state before first POST)
+    ha.ctl._last_control_snapshots.clear()
+    ha.ac["state"] = "heat"
+    ha.ai.evaluate_climate.return_value = decision(target_temperature=22, air_volume="low")
+    ha.ctl.review_engine = fake_review(ReviewOutcome(status="ok", verdict="approve", model="m",
+                                                    reasoning="22℃弱風にします", user_message_ja="22℃弱風にします"))
+    orig_set_ac = ha.client.set_aircon_state
+
+    def stop_before_first_post(ip, **kwargs):
+        ha.ctl.set_auto_control(False)
+        return orig_set_ac(ip, **kwargs)
+
+    ha.client.set_aircon_state = stop_before_first_post
+    ha.posts.clear()
+    await ha.ctl.run_once(automatic=True)
+    ha.client.set_aircon_state = orig_set_ac
+    ha.ctl.set_auto_control(True)
+    rec, unit = last_record(), summary_ac()
+    assert not ha.posts
+    assert rec["outcome"] == "skipped" and rec["written"] is False and rec["should_change"] is False
+    assert rec["commands"] == {} and rec["message_ja"] == "自動運転が止められたため、操作しません"
+    assert unit["outcome"] == "skipped" and unit["problem"] is False
+
+    # 4. interrupted (stopped inside set_aircon_state after first POST)
+    ha.ctl._last_control_snapshots.clear()
+    ha.ac["state"] = "heat"
+    ha.ac["attributes"]["temperature"] = 21
+    ha.ac["attributes"]["fan_mode"] = "level_4"
+    ha.ai.evaluate_climate.return_value = decision(mode="cool", target_temperature=25, air_volume="low")
+    ha.ctl.review_engine = fake_review(ReviewOutcome(status="ok", verdict="approve", model="m",
+                                                    reasoning="冷房25℃弱風にします", user_message_ja="冷房25℃弱風にします"))
+    orig_post = ha.client.http.post
+
+    def stop_after_first_post(*args, **kwargs):
+        resp = orig_post(*args, **kwargs)
+        ha.ctl.set_auto_control(False)
+        return resp
+
+    ha.client.http.post = stop_after_first_post
+    ha.posts.clear()
+    _, res_decision = await ha.ctl.run_once(automatic=True)
+    ha.client.http.post = orig_post
+    rec, unit = last_record(), summary_ac()
+    assert len(ha.posts) == 1
+    assert rec["outcome"] == "interrupted" and rec["written"] == "partial"
+    assert rec["applied"] == ["mode"] and rec["dropped"] == {"temp": STOPPED, "volume": STOPPED}
+    assert rec["commands"] == {"mode": "cool"}
+    assert res_decision.commands.target_temperature is None and res_decision.commands.air_volume is None
+    assert "25" not in rec["message_ja"] and "弱風" not in rec["message_ja"] and "中断" in rec["message_ja"]
+    assert "25" not in rec["reasoning"] and "弱風" not in rec["reasoning"]
+    assert unit["outcome"] == "interrupted" and unit["problem"] is False
+
+
+async def test_remember_reads_preserves_room_temp_on_empty_snapshots(ha):
+    ha.layout.devices[1].is_primary_human_point = True
+    ha.ac["attributes"]["current_temperature"] = 28.5
+    ha.data["sensor.t"]["state"] = "22.5"
+    await ha.ctl._snapshots()
+    assert ha.ctl.units["ac"]["room_temp"] == 22.5
+    await ha.service.status()
+    assert ha.ctl.units["ac"]["room_temp"] == 22.5
+
+
+async def test_ha_no_default_ip_fallback_and_strips_url_token(ha, monkeypatch):
+    client = ha.connect(url="  http://test/  ", token="  secret\n ")
+    assert client.get_aircon_state(AC).ip_address == AC
+
+    monkeypatch.setattr(settings, "sharp_aircon_ip", AC)
+    monkeypatch.setattr(settings, "sharp_air_purifier_ip", AP)
+    no_ip_ac = ha.layout.devices[0].model_copy(update={"id": "ac_no_ip", "ip_address": None})
+    no_ip_ap = ha.layout.devices[1].model_copy(update={"id": "ap_no_ip", "ip_address": ""})
+    assert await ha.agg._collect(no_ip_ac) is None
+    assert await ha.agg._collect(no_ip_ap) is None
+
+    snap = (await ha.agg.collect_snapshots())[0]
+    snap.aircon.ip_address = None
+    assert await ha.ctl._device_unchanged(snap) is False
+
+
+def test_app_js_unknown_mode_hint_and_outcome_labels():
+    js = (Path(__file__).parents[1] / "src/web/static/app.js").read_text(encoding="utf-8")
+    assert "a.mode_known===false?'不明'" in js
+    assert "createElement('small')" in js and "mode-stop-hint" in js
+    assert "form.querySelector('.fields').append(hint)" in js
+    for outcome in ("partial", "unknown", "unconfirmed", "interrupted", "failed"):
+        assert f"{outcome}:" in js
+    assert "OUTCOME_LABELS[r.outcome]" in js
+
+
+def test_cli_control_exits_nonzero_on_problem(ha, monkeypatch, capsys):
+    ha.ac["state"] = "heat"
+    monkeypatch.setattr(cli, "build_controller", lambda mock_mode=False, layout_path=None: ha.ctl)
+
+    cli.main(["control", "--temp", "22"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["outcome"] == "written" and out["problem"] is False
+
+    ha.responses = [400]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["control", "--temp", "23"])
+    assert exc.value.code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["outcome"] == "failed" and out["problem"] is True
+
+
+def test_ha_token_never_leaks(tmp_path, monkeypatch, caplog):
+    token = "ha-secret-token-never-leak-98765"
+    log_path = tmp_path / "decisions.jsonl"
+    monkeypatch.setattr(settings, "decision_log_path", str(log_path))
+    monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
+    monkeypatch.setattr(settings, "review_enabled", False)
+    env = HA(tmp_path / "modes.json", token=token)
+    env.ac["state"] = "heat"
+
+    with caplog.at_level("DEBUG"):
+        env.get_responses = [httpx.Response(401, text="Unauthorized")]
+        with pytest.raises(httpx.HTTPStatusError):
+            env.client.get_aircon_state(AC)
+
+        with TestClient(create_app(env.ctl)) as web:
+            env.responses = [httpx.Response(401, text="Unauthorized"), 500]
+            r1 = web.post("/api/aircon/control", json=dict(target_temperature=23))
+            r2 = web.post("/api/aircon/control", json=dict(target_temperature=23))
+            env.ai.evaluate_climate.return_value = decision(target_temperature=22)
+            env.responses = [httpx.ConnectTimeout("timeout")] * 2
+            r3 = web.post("/api/ai/tune")
+            r4 = web.get("/api/status")
+            r5 = web.get("/api/decisions")
+        summary_resp = TestClient(create_summary_app(env.ctl)).get("/api/summary")
+
+    assert token not in caplog.text
+    for resp in (r1, r2, r3, r4, r5, summary_resp):
+        assert token not in resp.text
+    assert log_path.exists()
+    assert token not in log_path.read_text(encoding="utf-8")
+
+
+def test_default_interval_matches_config():
+    root = Path(__file__).parents[1]
+    assert "AUTO_TUNE_INTERVAL_MINUTES=30" in (root / ".env.example").read_text(encoding="utf-8")
+    assert "${AUTO_TUNE_INTERVAL_MINUTES:-30}" in (root / "entrypoint.sh").read_text(encoding="utf-8")

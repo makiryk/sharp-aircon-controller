@@ -24,9 +24,18 @@ class ClimateAggregator:
         self._humidity_estimate_warned = set()
         self.on_read = None
 
+    def _ip(self, device, default):
+        from src.adapters.homeassistant.client import HomeAssistantClient
+        if isinstance(self.echonet_client, HomeAssistantClient):
+            return device.ip_address
+        return device.ip_address or default
+
     def invalidate(self, key, ip):
+        from src.adapters.homeassistant.client import HomeAssistantClient
+        ha = isinstance(self.echonet_client, HomeAssistantClient)
         for d in self.layout.devices:
-            if d.id == key or (d.type == "sharp_air_purifier" and (d.ip_address or settings.sharp_air_purifier_ip) == ip):
+            if d.id == key or (d.type == "sharp_air_purifier" and (not ha or d.ip_address is not None)
+                               and self._ip(d, settings.sharp_air_purifier_ip) == ip):
                 self._cache.pop(d.id, None)
 
     @staticmethod
@@ -43,11 +52,11 @@ class ClimateAggregator:
         try:
             if device.type == "sharp_aircon":
                 value = await asyncio.to_thread(self.echonet_client.get_aircon_state,
-                    device.ip_address or settings.sharp_aircon_ip)
+                    self._ip(device, settings.sharp_aircon_ip))
                 temp, humidity = value.internal_temperature, None
             elif device.type == "sharp_air_purifier":
                 value = await asyncio.to_thread(self.echonet_client.get_air_purifier_state,
-                    device.ip_address or settings.sharp_air_purifier_ip)
+                    self._ip(device, settings.sharp_air_purifier_ip))
                 temp, humidity = value.temperature, value.humidity
             elif device.type == "switchbot_meter":
                 value = await asyncio.to_thread(self.switchbot_client.get_meter_status, device.device_id or device.id)

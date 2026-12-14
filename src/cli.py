@@ -55,6 +55,8 @@ async def run(args):
             air_purifier_airflow=args.purifier_volume, plasmacluster=args.plasmacluster, purifier_humidification=args.humidification,
             purifier_mode=args.purifier_mode), args.device_id)
         print(json.dumps(result, default=lambda o: o.model_dump(), ensure_ascii=False, indent=2))
+        if result.get("problem"):
+            raise SystemExit(1)
     elif args.command == "daemon":
         await controller.start_loop(args.interval)
     else:
