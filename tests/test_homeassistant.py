@@ -1008,7 +1008,7 @@ def test_default_interval_matches_config():
     # 範囲の中: 向きを守り今の値から 1℃ 以内の整数。変えないほうが target に近い（同じ）なら変えない
     ("heat", 22.5, 22.5, None), ("heat", 22.5, 22.7, None), ("heat", 22.2, 22.1, None),
     ("heat", 22.5, 22.3, None), ("heat", 22.5, 23, 23), ("heat", 22.5, 22, 22),
-    ("heat", 22.2, 23.5, 23), ("heat", 22.8, 22.0, 22), ("cool", 28.5, 29, None), ("cool", 28.5, 27, 28),
+    ("heat", 22.2, 23.5, 23), ("heat", 22.8, 22.0, 22), ("heat", 22.8, 22.4, None), ("cool", 28.5, 29, None), ("cool", 28.5, 27, 28),
     # 今の値が整数（ECHONET と同じ）
     ("heat", 22, 22.3, None), ("heat", 22, 22.7, 23), ("heat", 22, 25, 23),
     # 範囲の外: 1℃ 以内で範囲に入れるならそれ、届かなければ範囲の端
@@ -1017,7 +1017,7 @@ def test_default_interval_matches_config():
     # 今の値が分からないときは、切り替えでなければ変えない
     ("heat", None, 22.7, None), ("heat", float("nan"), 22.7, None),
     # cool から heat への切り替え: 新しいモードの絶対値（範囲の中の整数）
-    ("cool", 26, 22.3, 22),
+    ("cool", 26, 22.3, 22), ("cool", 26, 22.5, 23),
 ])
 async def test_guard_integer_temperature(ha, monkeypatch, mode, current, target, expected):
     monkeypatch.setattr("src.core.scheduler.is_cold_season", lambda snapshot: False)

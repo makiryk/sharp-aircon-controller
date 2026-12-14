@@ -748,19 +748,19 @@ class AutoAirconController:
             lower, upper = math.ceil(bounds[0]), math.floor(bounds[1])
             if decision.commands.mode in ("cool", "heat"):
                 # A switch to cool/heat carries an absolute setting for the new mode.
-                integer = max(lower, min(upper, round(target)))
+                integer = max(lower, min(upper, math.floor(target + 0.5)))  # 四捨五入
             elif current is None or not math.isfinite(current):
                 integer = None  # SafetyGuard already refuses this; never write blind
             elif not bounds[0] <= current <= bounds[1]:
                 # Back into the safe range, by at most 1℃ when that is enough.
                 lo, hi = max(lower, math.ceil(current - 1)), min(upper, math.floor(current + 1))
-                integer = (min(max(round(target), lo), hi) if lo <= hi
+                integer = (min(max(math.floor(target + 0.5), lo), hi) if lo <= hi
                            else lower if current < bounds[0] else upper)
             else:
                 # The one integer within 1℃ in the asked direction, unless staying is as close to the target.
                 step = math.floor(current) + 1 if target > current else math.ceil(current) - 1
                 integer = (step if target != current and lower <= step <= upper
-                           and abs(target - step) < abs(target - current) else None)
+                           and abs(target - step) < abs(target - current) - 1e-9 else None)
             if integer is None:
                 self._drop(decision, ("target_temperature",), "指定方向に変更できる整数温度がありません")
             decision.commands.target_temperature = integer
