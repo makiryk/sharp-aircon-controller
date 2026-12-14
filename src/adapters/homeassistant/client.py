@@ -4,7 +4,6 @@ import logging
 import math
 import re
 import threading
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -223,21 +222,26 @@ class HomeAssistantClient:
             except httpx.HTTPError:
                 return "unknown"
 
-    def _confirm(self, entity, expected):
+    def _confirm(self, entity, expected, stop_confirm):
         for _ in range(self.confirm_attempts):
-            time.sleep(self.poll_interval)
+            if stop_confirm.wait(self.poll_interval):
+                return None
             try:
                 state, _, _ = self._read(entity, self.read_timeout)
+                if stop_confirm.is_set():
+                    return None
                 if state == expected:
                     if entity.startswith("climate.") and state != "off":
                         self._remember(entity, "fan" if state == "fan_only" else state)
                     return True
             except (httpx.HTTPError, ValueError):
                 pass
+        if stop_confirm.is_set():
+            return None
         logger.warning("HA の %s が要求した状態になったことを確認できません", entity)
         return False
 
-    def _send(self, steps, result, still_ok):
+    def _send(self, steps, result, still_ok, stop_confirm):
         confirm = None
         reason = None
         for fields, service, body, expected in steps:
@@ -255,11 +259,11 @@ class HomeAssistantClient:
             if status != "applied":
                 reason = PREVIOUS
         if confirm:
-            result.confirmed = self._confirm(*confirm)
+            result.confirmed = self._confirm(*confirm, stop_confirm or threading.Event())
         return result
 
     def set_aircon_state(self, ip, power=None, mode=None, temp=None, volume=None,
-                         direction=None, plasmacluster=None, *, still_ok=None):
+                         direction=None, plasmacluster=None, *, still_ok=None, stop_confirm=None):
         row = self._row(ip, "climate")
         entity = row["climate"]
         if (power not in (None, "on", "off") or plasmacluster not in (None, "on", "off")
@@ -296,9 +300,9 @@ class HomeAssistantClient:
                               dict(entity_id=row["plasmacluster"]), None))
             else:
                 result.dropped["plasmacluster"] = "エンティティが未設定です"
-        return self._send(steps, result, still_ok)
+        return self._send(steps, result, still_ok, stop_confirm)
 
-    def set_air_purifier_state(self, ip, volume=None, humidification=None, mode=None, *, still_ok=None):
+    def set_air_purifier_state(self, ip, volume=None, humidification=None, mode=None, *, still_ok=None, stop_confirm=None):
         entity = self._row(ip, "fan")["fan"]
         if humidification is not None or mode is not None:
             raise ValueError("HA 経由では加湿とモードの切り替えはできません")
@@ -315,4 +319,4 @@ class HomeAssistantClient:
         service = "turn_on" if state == "off" else "set_" + field
         body = {"entity_id": entity, field: PERCENT.get(volume, "auto")}
         return self._send([(["volume"], "fan/" + service, body, "on" if state == "off" else None)],
-                          WriteResult(), still_ok)
+                          WriteResult(), still_ok, stop_confirm)

@@ -874,7 +874,7 @@ async def test_cancel_during_readback(ha, monkeypatch):
     assert "ac" in ha.ctl.last_change_times and "ac" in ha.ctl.last_mode_change_times
     assert ha.ctl.cache_generation == 1 and "ac" not in ha.agg._cache
     record = json.loads((ha.path.parent / "log").read_text(encoding="utf-8"))
-    assert record["applied"] == ["power"] and record["confirmed"] is True
+    assert record["applied"] == ["power"] and record["confirmed"] is None
     assert ha.ctl.units["ac"]["outcome"] == "written"
 
 
@@ -940,6 +940,7 @@ def test_cli_tune_reports_failure(ha, monkeypatch, capsys):
 def test_app_js_unknown_mode_hint_and_outcome_labels():
     js = (Path(__file__).parents[1] / "src/web/static/app.js").read_text(encoding="utf-8")
     assert "JSON.stringify(units.map(a=>[a.device_id,a.name,a.ip_address,a.stale]))" in js
+    assert "if(!result.problem){document.querySelector('input[name=feeling][value=clear]').checked=true;$('feedback-comment').value='';}" in js
     assert "notice(result.problem?result.user_message" in js
     assert "a.mode_known===false?'不明'" in js
     assert "createElement('small')" in js and "mode-stop-hint" in js
@@ -1001,3 +1002,92 @@ def test_default_interval_matches_config():
     root = Path(__file__).parents[1]
     assert "AUTO_TUNE_INTERVAL_MINUTES=30" in (root / ".env.example").read_text(encoding="utf-8")
     assert "${AUTO_TUNE_INTERVAL_MINUTES:-30}" in (root / "entrypoint.sh").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode,current,target,expected", [
+    ("heat", 22.5, 22.5, None), ("heat", 22.5, 22.7, 23), ("heat", 22.2, 22.1, 22),
+    ("heat", 22.5, 22.3, 22), ("heat", 22.2, 23.5, 23), ("cool", 28.5, 29, None),
+    ("heat", None, 22.7, 23), ("heat", float("nan"), 22.7, 23),
+    ("cool", 26, 22.3, 22),
+])
+async def test_guard_integer_temperature(ha, monkeypatch, mode, current, target, expected):
+    monkeypatch.setattr("src.core.scheduler.is_cold_season", lambda snapshot: False)
+    ha.ac["state"] = mode
+    snap = (await ha.agg.collect_snapshots())[0]
+    snap.aircon.target_temperature = current
+    switch = "heat" if mode == "cool" and target < 24 else None
+    result, _ = ha.ctl._guard(decision(mode=switch, target_temperature=target), snap, "ac", True)
+    assert result.commands.target_temperature == expected
+    assert result.should_change == (expected is not None)
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_shutdown_during_post(ha, monkeypatch, failure):
+    ha.ac["state"] = "heat"
+    ha.ai.evaluate_climate.return_value = decision(air_volume="low", air_purifier_airflow="med")
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    post = ha.client.http.post
+
+    def blocked(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        if failure:
+            raise RuntimeError("private")
+        return post(*args, **kwargs)
+
+    monkeypatch.setattr(ha.client.http, "post", blocked)
+    before = asyncio.all_tasks()
+    task = asyncio.create_task(ha.ctl.run_once(force=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        for pending in asyncio.all_tasks() - before:
+            pending.cancel()
+        await asyncio.sleep(0)
+        assert ha.ctl._lock.locked()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    record = json.loads((ha.path.parent / "log").read_text(encoding="utf-8"))
+    assert "purifier.volume" in record["dropped"]
+    if failure:
+        assert record["error"] == "RuntimeError" and "ac" not in ha.ctl.last_decisions
+    else:
+        assert record["applied"] == ["volume"] and record["outcome"] == "interrupted"
+        assert "ac" in ha.ctl.last_change_times and len(ha.posts) == 1
+
+
+@pytest.mark.parametrize("review", [False, True])
+async def test_cancel_after_stop(ha, monkeypatch, review):
+    monkeypatch.setattr(settings, "review_enabled", review)
+    monkeypatch.setattr("src.core.scheduler.is_sleep_time", lambda dt=None: False)
+    ha.ac["state"] = "heat"
+    ha.data["sensor.out"]["state"] = "28"
+    ha.ai.evaluate_climate.return_value = decision(mode="cool", target_temperature=25)
+    ha.ctl.review_engine = fake_review(ReviewOutcome(status="ok", verdict="approve", model="m"))
+    post, confirm = ha.client.http.post, ha.client._confirm
+    loop, entered = asyncio.get_running_loop(), asyncio.Event()
+
+    def stop(*args, **kwargs):
+        response = post(*args, **kwargs)
+        ha.ctl.set_auto_control(False)
+        return response
+
+    def signal(*args):
+        loop.call_soon_threadsafe(entered.set)
+        return confirm(*args)
+
+    ha.client.poll_interval = 4
+    monkeypatch.setattr(ha.client.http, "post", stop)
+    monkeypatch.setattr(ha.client, "_confirm", signal)
+    task = asyncio.create_task(ha.ctl.run_once(automatic=True))
+    await asyncio.wait_for(entered.wait(), 3)
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=1)
+    assert task in done and task.cancelled()
+    record = json.loads((ha.path.parent / "log").read_text(encoding="utf-8"))
+    assert record["commands"] == {"mode": "cool"} and record["confirmed"] is None
+    assert ha.ctl.last_decisions["ac"].commands.target_temperature is None
+    if review:
+        assert "中断" in record["message_ja"]

@@ -122,3 +122,12 @@ def test_purifier_protocol():
     client._request = Mock(return_value={0xA0: b""})
     assert client.set_air_purifier_state("127.0.0.2", volume="med").applied
     client._request.assert_called_once_with("127.0.0.2", AIR_PURIFIER, 0x61, {0xA0: b"\x33"})
+
+
+@pytest.mark.parametrize("target,expected", [(20, 25), (25, 25), (27, 27), (30, 27)])
+async def test_echonet_integer_step(target, expected, monkeypatch):
+    monkeypatch.setattr("src.core.scheduler.is_cold_season", lambda snapshot: False)
+    ctl = controller()
+    ctl.ai_engine.evaluate_climate = AsyncMock(return_value=decision(target_temperature=target))
+    await ctl.run_once(force=True)
+    assert ctl.echonet_client.set_aircon_state.call_args.kwargs["temp"] == expected

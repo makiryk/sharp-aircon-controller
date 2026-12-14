@@ -233,10 +233,14 @@ class EchonetClient:
                 writes.append({0xF3: mapping[value]})
         fields = [k for k, v in dict(volume=volume, humidification=humidification, mode=mode).items() if v is not None]
         result = WriteResult()
+        if writes and not self.mock_mode and not ip:
+            raise ValueError("Device IP is not configured")
         for index, (field, properties) in enumerate(zip(fields, writes)):
             try:
                 reply = {} if self.mock_mode else self._request(ip, AIR_PURIFIER, 0x61, properties)
-            except Exception:
+            except ValueError:
+                result.failed.append(field)
+            except OSError:
                 # A missing reply does not establish whether the device acted.
                 result.unknown.append(field)
             else:

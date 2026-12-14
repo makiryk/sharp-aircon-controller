@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass, field
 
 STOPPED = "自動制御が停止された"
+CANCELLED = "処理が取り消された"
 PREVIOUS = "前の項目の失敗"
 
 
@@ -29,7 +30,7 @@ class WriteResult:
 
 
 def classify(result: WriteResult):
-    stopped = STOPPED in result.dropped.values()
+    stopped = any(reason in (STOPPED, CANCELLED) for reason in result.dropped.values())
     if result.unknown:
         return "unknown", "unknown", True
     if not result.applied:

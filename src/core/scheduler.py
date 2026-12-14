@@ -1,5 +1,8 @@
 """Serialize collection, inference, safety checks and device writes."""
 import asyncio
+import contextvars
+import functools
+import threading
 import json
 import logging
 import math
@@ -19,7 +22,7 @@ from src.core.season import is_cold_season
 from src.core.safety_guard import SafetyGuard
 from src.adapters.echonet.client import EchonetClient
 from src.adapters.homeassistant.client import HomeAssistantClient
-from src.core.write_result import PREVIOUS, STOPPED, WriteResult
+from src.core.write_result import CANCELLED, PREVIOUS, STOPPED, WriteResult
 from src.domain.climate import AirconState, AirPurifierState, ClimateSpatialSnapshot
 from src.domain.aircon import AIControlDecision, AirconControlCommand
 
@@ -598,9 +601,15 @@ class AutoAirconController:
         try:
             await self._write(written, decision, snapshot, False, still_ok=lambda: self._still_automatic(unit),
                               skipped=skipped, touched=touched)
-        except asyncio.CancelledError:
-            self._log_decision(snapshot, decision, key, False, False, None, written, extra=extra, touched=touched)
-            self.last_decisions[key] = decision
+        except asyncio.CancelledError as exc:
+            if skipped:
+                decision = self._interrupted(decision, written, skipped)
+                extra["message_ja"] = decision.user_message_ja
+            error = error_text(exc.__cause__) if exc.__cause__ is not None else None
+            self._log_decision(snapshot, decision, key, False, False, None, written,
+                               error=error, extra=extra, touched=touched)
+            if exc.__cause__ is None:
+                self.last_decisions[key] = decision
             raise
         except Exception as exc:
             self._log_decision(snapshot, decision, key, False, False, None, written, error=error_text(exc),
@@ -647,9 +656,14 @@ class AutoAirconController:
         written, skipped = WriteResult(), []
         try:
             await self._write(written, decision, snapshot, dry_run, still_ok, skipped=skipped, touched=touched)
-        except asyncio.CancelledError:
-            self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written, touched=touched)
-            self.last_decisions[key] = decision
+        except asyncio.CancelledError as exc:
+            if skipped:
+                decision = self._interrupted(decision, written, skipped)
+            error = error_text(exc.__cause__) if exc.__cause__ is not None else None
+            self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written,
+                               error=error, touched=touched)
+            if exc.__cause__ is None:
+                self.last_decisions[key] = decision
             raise
         except Exception as exc:
             self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written, error=error_text(exc), touched=touched)
@@ -668,12 +682,6 @@ class AutoAirconController:
         if decision.commands.plasmacluster == "keep":
             decision.commands.plasmacluster = None
         self._keep_stopped_unit_quiet(decision, snapshot)
-        # B3 supports integer Celsius; round toward the present setting.
-        target = decision.commands.target_temperature
-        if target is not None and math.isfinite(target):
-            current = snapshot.aircon.target_temperature
-            decision.commands.target_temperature = (round(target) if current is None
-                else math.floor(target) if target > current else math.ceil(target))
         if decision.commands.air_direction == "upper":
             decision.commands.air_direction = "horizontal"
         # The aircon's own history gates this decision; a shared purifier is gated by its own history below,
@@ -728,9 +736,17 @@ class AutoAirconController:
             bounds = self.safety_guard.heat_temp_range if mode == "heat" else self.safety_guard.cool_temp_range
             target = decision.commands.target_temperature
             current = snapshot.aircon.target_temperature
-            integer = (round(target) if current is None or not math.isfinite(current)
-                       else math.floor(target) if target > current else math.ceil(target))
-            decision.commands.target_temperature = max(math.ceil(bounds[0]), min(math.floor(bounds[1]), integer))
+            lower, upper = math.ceil(bounds[0]), math.floor(bounds[1])
+            if (decision.commands.mode in ("cool", "heat") or current is None
+                    or not math.isfinite(current) or not bounds[0] <= current <= bounds[1]):
+                integer = max(lower, min(upper, round(target)))
+            else:
+                # There is exactly one integer in each directed one-degree interval.
+                integer = math.floor(current) + 1 if target > current else math.ceil(current) - 1
+                if target == current or not lower <= integer <= upper:
+                    self._drop(decision, ("target_temperature",), "指定方向に変更できる整数温度がありません")
+                    integer = None
+            decision.commands.target_temperature = integer
         return decision, forced_heat and decision.commands.mode == "heat"
 
     async def send_commands(self, result, command, aircon, purifier, still_ok=None, skipped=None, baseline=None, touched=None):
@@ -766,20 +782,28 @@ class AutoAirconController:
                 key = aircon_key(device)
                 ip = self._device_ip(device.ip_address, settings.sharp_aircon_ip)
             if ha:
-                values["still_ok"] = still_ok
+                stop_confirm = threading.Event()
+                values.update(still_ok=still_ok, stop_confirm=stop_confirm)
             cancellation = None
             if stopped:
                 part = WriteResult(dropped=dict.fromkeys(fields, STOPPED))
             else:
                 # A cancelled await cannot stop a worker thread. Keep the lock until
                 # its outcome is accounted for, even if cancellation is repeated.
-                worker = asyncio.create_task(asyncio.to_thread(method, ip, **values))
+                # A Task wrapping to_thread would itself be cancelled by asyncio.run at shutdown.
+                call = functools.partial(contextvars.copy_context().run, method, ip, **values)
+                worker = asyncio.get_running_loop().run_in_executor(None, call)
                 try:
                     while not worker.done():
                         try:
                             await asyncio.shield(worker)
                         except asyncio.CancelledError as exc:
                             cancellation = exc
+                            if ha:
+                                stop_confirm.set()
+                            if not prefix:
+                                result.dropped.update({"purifier." + k: CANCELLED
+                                                       for k, v in fan.items() if v is not None})
                     part = worker.result()
                 except Exception as exc:
                     result.failed.extend(prefix + k for k in fields)

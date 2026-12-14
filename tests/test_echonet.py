@@ -1,7 +1,7 @@
 import socket
 from unittest.mock import MagicMock, patch
 import pytest
-from src.adapters.echonet.client import (EchonetClient, encode_packet, decode_packet, AIRCON, SEOJ, NODE_PROFILE)
+from src.adapters.echonet.client import (EchonetClient, encode_packet, decode_packet, AIRCON, AIR_PURIFIER, SEOJ, NODE_PROFILE)
 
 
 @pytest.mark.parametrize("reply,field", [({0xF3: b"x"}, "failed"), (TimeoutError(), "unknown")])
@@ -352,3 +352,20 @@ def test_plasmacluster_optional_timeout():
     client._request = MagicMock(side_effect=[{0x80: b"0", 0xB0: b"B", 0xB3: b"\x19",
         0xA0: b"A", 0xBB: b"\x1b"}, TimeoutError()])
     assert client.get_aircon_state("192.0.2.1").plasmacluster is None
+
+
+def test_purifier_setc_sna():
+    packet = encode_packet(1, SEOJ, 0x51, {0xA0: b""}, seoj=AIR_PURIFIER)
+    sock = udp_socket([(packet, ("192.0.2.1", 3610))])
+    with patch("socket.socket", return_value=sock):
+        result = EchonetClient().set_air_purifier_state("192.0.2.1", "low", "on")
+    assert result.failed == ["volume"] and not result.unknown
+    assert list(result.dropped) == ["humidification"]
+    sock.sendto.assert_called_once()
+
+
+def test_purifier_missing_ip():
+    with pytest.raises(ValueError, match="IP"):
+        EchonetClient().set_air_purifier_state("", "low")
+    assert not EchonetClient().set_air_purifier_state("").failed
+    assert EchonetClient(mock_mode=True).set_air_purifier_state("", "low").applied == ["volume"]
