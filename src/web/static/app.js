@@ -34,7 +34,7 @@ function notice(message, error=false) {
 }
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  if (!response.ok) { const data=await response.json().catch(()=>({})); throw new Error(typeof data.detail==='string'?data.detail:`処理に失敗しました (${response.status})`); }
+  if (!response.ok) { const data=await response.json().catch(()=>({})); if(data.outcome)return data; throw new Error(typeof data.detail==='string'?data.detail:`処理に失敗しました (${response.status})`); }
   return response.json();
 }
 async function busy(button, action) {button.disabled=true;try {await action();}catch(e){notice(e.message,true);}finally{button.disabled=false;}}
@@ -320,7 +320,7 @@ const configuredAircons=()=>(layout?.devices||[]).filter(d=>d.type==='sharp_airc
 // 状態は ID の一致だけで引く（欠測の機器に別の機器の状態を当てない）。ID の無い旧形式の単一台だけ例外
 const unitFor=id=>aircons().find(a=>a.device_id===id)||(configuredAircons()<=1&&aircons().length===1&&!aircons()[0].device_id?aircons()[0]:null);
 function airconPicker(){let sel=$('aircon-select');if(!sel){sel=document.createElement('select');sel.id='aircon-select';sel.setAttribute('aria-label','対象のエアコン');sel.onchange=()=>{const d=(layout?.devices||[]).find(d=>d.type==='sharp_aircon'&&(d.device_id||d.id)===sel.value);if(d){selected=d;showSelection();}lastStatus&&updateStatus(lastStatus);};$('aircon-state').before(sel);}
-  const units=aircons(),keep=sel.value,ids=units.map(a=>a.device_id??'').join('|');if(sel.dataset.ids!==ids){sel.replaceChildren(...units.map(a=>{const o=document.createElement('option');o.value=a.device_id??'';o.textContent=(a.name||a.device_id||a.ip_address||'エアコン')+(a.stale?' (未接続)':'');return o;}));sel.dataset.ids=ids;if(units.some(a=>(a.device_id??'')===keep))sel.value=keep;}
+  const units=aircons().length?aircons():(layout?.devices||[]).filter(d=>d.ha_entities?.climate).map(d=>({device_id:d.id,name:d.name,stale:true})),keep=sel.value,ids=units.map(a=>a.device_id??'').join('|');if(sel.dataset.ids!==ids){sel.replaceChildren(...units.map(a=>{const o=document.createElement('option');o.value=a.device_id??'';o.textContent=(a.name||a.device_id||a.ip_address||'エアコン')+(a.stale?' (未接続)':'');return o;}));sel.dataset.ids=ids;if(units.some(a=>(a.device_id??'')===keep))sel.value=keep;}
   sel.hidden=configuredAircons()<2;return units.find(a=>(a.device_id??'')===sel.value)||units[0];}
 let lastStatus=null,lastSynced='';
 function syncAirconSelect(d){const sel=$('aircon-select');if(!sel)return;const id=d.device_id||d.id;if([...sel.options].some(o=>o.value===id)&&sel.value!==id){sel.value=id;lastStatus&&updateStatus(lastStatus);}}
@@ -355,10 +355,19 @@ function updateStatus(data){lastStatus=data;snapshot=data.snapshot;heatDirty=tru
 }
 async function poll(){const revision=autoControlRevision;await pollAutoControl();try{const data=await api('/api/status');if(!autoControlPending&&revision===autoControlRevision)syncAutoControl(data.auto_control_enabled);updateStatus(data);$('connection').textContent='● リアルタイム監視中';}catch(e){$('connection').textContent='接続エラー • 再試行中';$('updated').textContent='表示値は最終取得時点の値です';}}
 $('tune').onclick=()=>busy($('tune'),async()=>{const feeling=document.querySelector('input[name=feeling]:checked')?.value;const result=await api('/api/ai/tune',{room:$('feedback-room').value||null,user_feedback:{feeling:feeling==='clear'?null:feeling,comment:$('feedback-comment').value.trim()||null}});document.querySelector('input[name=feeling][value=clear]').checked=true;$('feedback-comment').value='';notice(result.executed?'AI診断と制御を実行しました':'AI診断完了：設定を維持します');await poll();});
-async function featureControl(button,feature,value){await busy(button,async()=>{const id=feature==='plasmacluster'?$('aircon-select')?.value:null;await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),{[feature]:value});notice('設定を反映しました');await poll();});}
+function showWriteResult(r){
+  const details=[r.outcome];
+  if(r.failed.length)details.push('失敗 '+r.failed.join(', '));
+  if(r.unknown.length)details.push('到達不明 '+r.unknown.join(', '));
+  for(const [key,reason] of Object.entries(r.dropped))details.push(key+' '+reason);
+  details.push(r.confirmed===null?'読み戻しなし':r.confirmed?'反映確認済み':'反映未確認');
+  notice(r.message+'（'+details.join('、')+'）',!r.success);
+}
+$('control-form').elements.mode.title='HA 経由で停止中にモードを指定するときは電源オンも指定してください';
+async function featureControl(button,feature,value){await busy(button,async()=>{const id=feature==='plasmacluster'?$('aircon-select')?.value:null;const result=await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),{[feature]:value});showWriteResult(result);await poll();});}
 document.querySelectorAll('[data-feature]').forEach(button=>button.onclick=()=>featureControl(button,button.dataset.feature,button.dataset.value));
 $('apply-purifier-mode').onclick=e=>featureControl(e.currentTarget,'purifier_mode',$('purifier-mode').value);
-$('control-form').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const values=Object.fromEntries(new FormData(e.target));values.target_temperature=Number(values.target_temperature);const id=$('aircon-select')?.value;await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),values);notice('設定を反映しました');await poll();});};
+$('control-form').onsubmit=e=>{e.preventDefault();busy(e.submitter,async()=>{const values=Object.fromEntries(new FormData(e.target));values.target_temperature=Number(values.target_temperature);const id=$('aircon-select')?.value;const result=await api('/api/aircon/control'+(id?`?device_id=${encodeURIComponent(id)}`:''),values.power==='off'&&layout?.devices.some(d=>d.ha_entities?.climate)?{power:'off'}:values);showWriteResult(result);await poll();});};
 // ================= 3D 空間ビュー（Three.js r128 + OrbitControls） =================
 // 座標: レイアウトの (x, y, 高さ z) → Three.js の (x, z, y)。ライブラリは 3D を初めて開いたときだけ CDN から読み込む
 const THREE_URLS=['https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js','https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js'];
@@ -506,7 +515,7 @@ for(const b of document.querySelectorAll('.tabs [data-tab]'))b.addEventListener(
 {let t='ops';try{t=localStorage.getItem('activeTab')||'ops';}catch{}setTab(t,false);}
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
 function feedbackRoomPicker(){const select=$('feedback-room'),value=select.value;select.replaceChildren(new Option('すべての部屋',''));const zones=new Set((layout.devices||[]).map(d=>d.zone).filter(Boolean));for(const zone of zones){const room=(layout.rooms||[]).find(r=>r.zone===zone);select.add(new Option(room?.name||({living:'リビング',bedroom:'寝室'}[zone])||zone,zone));}for(const d of layout.devices.filter(d=>d.type==='sharp_aircon'))select.add(new Option(d.name||d.id,d.id));select.value=value;}
-async function start(){try{layout=await api('/api/layout');loadHousehold();loadLocation();feedbackRoomPicker();$('room-title').textContent=layout.room.name;$('room-width').value=floorOf().width_meters;$('room-depth').value=floorOf().depth_meters;document.querySelector('.section-heading .pill').textContent=`${floorOf().grid_size} m グリッド`;resize();await poll();}catch(e){notice(e.message,true);}finally{setTimeout(pollLoop,3000);}}
+async function start(){try{layout=await api('/api/layout');loadHousehold();loadLocation();feedbackRoomPicker();$('room-title').textContent=layout.room.name;$('room-width').value=floorOf().width_meters;$('room-depth').value=floorOf().depth_meters;document.querySelector('.section-heading .pill').textContent=`${floorOf().grid_size} m グリッド`;resize();if(layout.devices.some(d=>d.ha_entities?.climate))airconPicker();await poll();}catch(e){notice(e.message,true);}finally{setTimeout(pollLoop,3000);}}
 async function pollLoop(){await poll();setTimeout(pollLoop,3000);}
 
 // ================= 判断の記録（提案 → レビュー → 操作。docs/ai_decision_spec.md 5.6） =================

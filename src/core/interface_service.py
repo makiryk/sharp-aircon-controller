@@ -1,5 +1,4 @@
 """Shared application operations for the HTTP and MCP interfaces."""
-import asyncio
 import math
 import logging
 import time
@@ -7,8 +6,10 @@ from pathlib import Path
 from typing import Optional
 
 from src.config import settings
+from src.adapters.homeassistant.client import HomeAssistantClient
+from src.core.write_result import WriteResult
 from src.core.ai_engine import validate_commands
-from src.core.scheduler import aircon_key, purifier_key, room_matches
+from src.core.scheduler import room_matches
 from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
 
@@ -20,9 +21,18 @@ def layout_path() -> Path:
     return settings.layout_file_path if settings.layout_file_path.exists() else settings.layout_example_path
 
 
-def build_interface_controller(mock_mode=False):
-    # Import lazily: importing CLI also configures stdout, which must stay clean for MCP.
+def device_client(layout, mock_mode):
     from src.adapters.echonet.client import EchonetClient
+    if mock_mode or settings.device_backend == "echonet":
+        return EchonetClient(mock_mode=mock_mode)
+    if settings.device_backend == "homeassistant":
+        return HomeAssistantClient(layout, settings.ha_url, settings.ha_token)
+    raise ValueError("DEVICE_BACKEND は echonet または homeassistant を指定してください")
+
+
+def build_interface_controller(mock_mode=False):
+    mock_mode = mock_mode or settings.mock_mode
+    # Import lazily: importing CLI also configures stdout, which must stay clean for MCP.
     from src.adapters.switchbot.client import SwitchBotClient
     from src.core.aggregator import ClimateAggregator
     from src.core.ai_engine import GeminiDecisionEngine
@@ -34,7 +44,7 @@ def build_interface_controller(mock_mode=False):
     if not mock_mode and any(d.type == "switchbot_meter" for d in layout.devices):
         if not (settings.switchbot_token and settings.switchbot_secret):
             raise ValueError("SwitchBot認証情報が必要です。デモには --mock を指定してください")
-    client = EchonetClient(mock_mode=mock_mode)
+    client = device_client(layout, mock_mode)
     log_review_setup(mock_mode)
     return AutoAirconController(
         ClimateAggregator(layout, client, SwitchBotClient(mock_mode=mock_mode)),
@@ -50,7 +60,7 @@ class InterfaceService:
 
     def __init__(self, controller):
         self.controller = controller
-        self._status_cache = None  # (monotonic time, snapshot or exception)
+        self._status_cache = None  # (monotonic time, snapshot or exception, cache generation)
 
     def set_auto_control(self, enabled: bool) -> dict:
         return {"success": True, "auto_control_enabled": self.controller.set_auto_control(enabled)}
@@ -61,12 +71,13 @@ class InterfaceService:
     async def status(self):
         async with self.controller._lock:
             cached = self._status_cache
-            if cached is None or time.monotonic() - cached[0] >= self.STATUS_TTL_SECONDS:
+            if (cached is None or cached[2] != self.controller.cache_generation
+                    or time.monotonic() - cached[0] >= self.STATUS_TTL_SECONDS):
                 try:
                     result = await self.controller.aggregator.collect_snapshot()
                 except (RuntimeError, OSError) as exc:
                     result = exc
-                self._status_cache = cached = (time.monotonic(), result)
+                self._status_cache = cached = (time.monotonic(), result, self.controller.cache_generation)
             if isinstance(cached[1], Exception):
                 raise cached[1]
             self.controller.last_snapshot = cached[1]
@@ -126,6 +137,9 @@ class InterfaceService:
             if item.blow_direction_deg is not None and not math.isfinite(item.blow_direction_deg):
                 raise ValueError("吹き出し角度が無効です")
         async with self.controller._lock:
+            client = getattr(self.controller, "echonet_client", None)
+            if isinstance(client, HomeAssistantClient):
+                table = client.build_table(layout)
             path = settings.layout_file_path
             path.parent.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(".json.tmp")
@@ -134,6 +148,11 @@ class InterfaceService:
                 temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)
+            if isinstance(client, HomeAssistantClient):
+                client.entities = table
+                self.controller.aggregator._cache.clear()
+            if hasattr(self.controller, "units"):
+                self.controller.units.clear()
             self.controller.aggregator.layout = layout
             self.controller.last_snapshot = None
             self.invalidate_status()
@@ -154,7 +173,9 @@ class InterfaceService:
         if not any(v is not None for v in command.model_dump().values()):
             raise ValueError("変更する設定を指定してください")
         async with self.controller._lock:
-            snapshot = await self.controller.aggregator.collect_snapshot()
+            ha = isinstance(self.controller.echonet_client, HomeAssistantClient)
+            stop_only = ha and command.model_dump(exclude_none=True) == {"power": "off"}
+            snapshot = None if stop_only else await self.controller.aggregator.collect_snapshot()
             if room:
                 kind = "sharp_air_purifier" if any((command.air_purifier_airflow, command.purifier_humidification, command.purifier_mode)) else "sharp_aircon"
                 devices = [d for d in self.controller.aggregator.layout.devices if d.type == kind]
@@ -177,34 +198,36 @@ class InterfaceService:
                 raise ValueError("空気清浄機が見つかりません")
             if purifier_change and snapshot.air_purifier.stale:
                 raise ValueError("空気清浄機の最新状態を取得できないため操作しません")
-            values = dict(power=command.power, mode=command.mode, temp=target,
-                          volume=command.air_volume, direction=command.air_direction)
-            if command.plasmacluster:
-                values["plasmacluster"] = command.plasmacluster
             aircon = None
-            if any(v is not None for v in values.values()):
+            if stop_only:
+                devices = [d for d in self.controller.aggregator.layout.devices if d.type == "sharp_aircon"
+                           and (device_id is None or device_id in (d.id, d.ip_address))]
+                if len(devices) != 1:
+                    raise ValueError("停止するエアコンを device_id で一意に指定してください")
+                aircon = devices[0].model_copy(update={"device_id": devices[0].id})
+            elif any(getattr(command, name) is not None for name in
+                     ("power", "mode", "target_temperature", "air_volume", "air_direction", "plasmacluster")):
                 aircon = self._select_aircon(snapshot, device_id)
-                if command.air_direction and aircon.air_direction is None:
+                if ha and not aircon.is_on and command.mode and command.power is None:
+                    raise ValueError("停止中です。起動するときは電源オンも指定してください")
+                if not ha and command.air_direction and aircon.air_direction is None:
                     logger.info("エアコン %s は風向非対応のためスキップします", aircon.device_id)
                     command.air_direction = None
-                    values["direction"] = None
-                if any(v is not None for v in values.values()):
-                    ok = await asyncio.to_thread(self.controller.echonet_client.set_aircon_state,
-                        aircon.ip_address or settings.sharp_aircon_ip, **values)
-                    if not ok:
-                        raise RuntimeError("エアコンが設定を拒否しました")
-                    self.controller.record_change(aircon_key(aircon))
-            if purifier_change:
-                extras = {k: v for k, v in dict(humidification=command.purifier_humidification, mode=command.purifier_mode).items() if v is not None}
-                ok = await asyncio.to_thread(self.controller.echonet_client.set_air_purifier_state,
-                    snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip,
-                    volume=command.air_purifier_airflow, **extras)
-                if not ok:
-                    raise RuntimeError("空気清浄機が設定を拒否しました")
-                self.controller.record_change(purifier_key(snapshot.air_purifier))
+            result = WriteResult()
+            try:
+                await self.controller.send_commands(result, command, aircon,
+                    snapshot.air_purifier if purifier_change else None)
+            except Exception:
+                if not result.applied:
+                    raise
+                logger.warning("エアコンの操作後に空気清浄機の操作に失敗しました")
             self.controller.last_snapshot = None
             self.invalidate_status()
-        return {"success": True, "message": "設定を反映しました", "commands_applied": command,
+        report = result.report()
+        message = {"written": "設定を受け付けました", "partial": "一部の設定に失敗しました",
+                   "failed": "設定に失敗しました", "unconfirmed": "状態の反映を確認できません",
+                   "unknown": "設定が届いたか分かりません"}.get(report["outcome"], "変更はありません")
+        return {**report, "success": not report["problem"], "message": message, "commands_applied": command,
                 "device_id": aircon.device_id if aircon else None}
 
     async def tune(self, force=False, user_feedback=None, room=None):

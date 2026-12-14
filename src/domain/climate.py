@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional
 from src.domain.layout import HouseholdProfile
 
@@ -38,6 +38,8 @@ class AirconState:
     name: Optional[str] = None
     stale: bool = False  # 今回の取得に失敗し、キャッシュ（最大15分前）の値。制御の書き込みには使わない
     plasmacluster: Optional[bool] = None
+    mode_known: bool = True
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 @dataclass
 class AirPurifierState:
@@ -45,13 +47,14 @@ class AirPurifierState:
     air_volume: str             # auto / low / med / high
     temperature: Optional[float] = None
     humidity: Optional[float] = None
-    air_quality: str = "clean"  # clean / dirty
+    air_quality: Optional[str] = "clean"  # clean / dirty
     ip_address: Optional[str] = None
     stale: bool = False  # キャッシュの値（AirconState.stale と同じ）
 
     illuminance: Optional[str] = None
     pm25: Optional[int] = None
     humidifying: Optional[bool] = None
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 @dataclass
 class OutdoorWeather:

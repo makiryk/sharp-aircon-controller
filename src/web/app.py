@@ -129,7 +129,11 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
     @app.post("/api/aircon/control")
     async def control(command: AirconControlCommand, device_id: Optional[str] = None):
         """device_id（クエリ）で対象のエアコンを指定する。1台だけなら省略できる。"""
-        return await service.control(command, device_id)
+        result = await service.control(command, device_id)
+        if result["outcome"] == "failed":
+            from fastapi.encoders import jsonable_encoder
+            return JSONResponse(status_code=503, content=jsonable_encoder(dict(result, detail=result["message"])))
+        return result
 
     @app.get("/api/ai/control")
     async def get_ai_control():
@@ -180,7 +184,9 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
                 if not action:
                     return response("つけて、または消して、と伝えてください。", False)
                 field = "purifier_humidification" if name == "HumidifierIntent" else "plasmacluster"
-                await service.control(AirconControlCommand(**{field: action}), room=slot("room"))
+                result = await service.control(AirconControlCommand(**{field: action}), room=slot("room"))
+                if result["outcome"] != "written":
+                    return response("操作できませんでした。" + result["message"])
                 label = "加湿" if name == "HumidifierIntent" else "プラズマクラスター"
                 return response(f"{slot('room') + 'の' if slot('room') else ''}{label}を{'オン' if action == 'on' else 'オフ'}にしました。")
             if name == "StatusIntent":
@@ -208,7 +214,7 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
 
 
 if __name__ == "__main__":
-    import uvicorn
+    from src.web.summary import serve
     parser = argparse.ArgumentParser(description="フロアマップUI")
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--host", default="127.0.0.1")
@@ -217,6 +223,5 @@ if __name__ == "__main__":
                         help="通常時間帯の自動運転間隔（分）。就寝時間帯は SLEEP_AUTO_TUNE_INTERVAL_MINUTES を使用。0 なら自動運転しない")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    uvicorn.run(create_app(mock_mode=args.mock,
-                           auto_interval_minutes=None if args.auto_interval == 0 else args.auto_interval),
-                host=args.host, port=args.port)
+    app = create_app(mock_mode=args.mock, auto_interval_minutes=args.auto_interval or None)
+    asyncio.run(serve(app, args.host, args.port))

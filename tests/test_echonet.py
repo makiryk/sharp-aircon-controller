@@ -111,7 +111,7 @@ def test_sharp_aircon_modes_and_volume_levels(mode, volume, expected_mode, expec
 def test_set_other_mode_and_representative_volume(volume, code):
     client = EchonetClient()
     client._request = MagicMock(return_value={0xB0: b"", 0xA0: b""})
-    assert client.set_aircon_state("192.0.2.1", mode="other", volume=volume)
+    assert client.set_aircon_state("192.0.2.1", mode="other", volume=volume).applied
     assert client._request.call_args.args[3] == {0xB0: b"\x40", 0xA0: bytes([code])}
 
 
@@ -125,7 +125,7 @@ def test_set_ack_and_payload():
     response = encode_packet(1, SEOJ, 0x71, {0x80: b"", 0xB3: b""}, seoj=AIRCON)
     sock = udp_socket([(response, ("192.0.2.1", 3610))])
     with patch("socket.socket", return_value=sock):
-        assert EchonetClient().set_aircon_state("192.0.2.1", power="on", temp=25)
+        assert EchonetClient().set_aircon_state("192.0.2.1", power="on", temp=25).applied
     assert decode_packet(sock.sendto.call_args.args[0])["properties"] == {0x80: b"0", 0xB3: b"\x19"}
 
 
@@ -165,7 +165,7 @@ def test_wrong_tid_and_source_are_ignored():
     valid = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
     sock = udp_socket([(wrong_tid, ("192.0.2.1", 3610)), (valid, ("192.0.2.2", 3610)), (valid, ("192.0.2.1", 3610))])
     with patch("socket.socket", return_value=sock):
-        assert EchonetClient().set_aircon_state("192.0.2.1", power="off")
+        assert EchonetClient().set_aircon_state("192.0.2.1", power="off").applied
 
 
 def test_get_sna_from_real_sharp_units():
@@ -198,7 +198,7 @@ def test_requests_are_sent_from_port_3610():
     response = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
     sock = udp_socket([(response, ("192.0.2.1", 3610))])
     with patch("socket.socket", return_value=sock):
-        assert EchonetClient().set_aircon_state("192.0.2.1", power="off")
+        assert EchonetClient().set_aircon_state("192.0.2.1", power="off").applied
     sock.bind.assert_called_once_with(("", 3610))
 
 
@@ -208,7 +208,7 @@ def test_bind_waits_while_port_is_busy():
                                            ("192.0.2.1", 3610))])
     busy.bind.side_effect = OSError(errno.EADDRINUSE, "in use")
     with patch("socket.socket", side_effect=[busy, free]), patch("time.sleep"):
-        assert EchonetClient().set_aircon_state("192.0.2.1", power="off")
+        assert EchonetClient().set_aircon_state("192.0.2.1", power="off").applied
     busy.close.assert_called_once()
 
 
@@ -222,7 +222,7 @@ def test_waiting_for_the_port_does_not_consume_the_response_window():
     threading.Timer(0.4, client._sock_lock.release).start()  # another request holds the port for 2x timeout
     started = real_time.monotonic()
     with patch("socket.socket", return_value=sock):
-        assert client.set_aircon_state("192.0.2.1", power="off")
+        assert client.set_aircon_state("192.0.2.1", power="off").applied
     assert real_time.monotonic() - started >= 0.35
 
 
@@ -230,7 +230,7 @@ def test_bind_port_zero_skips_bind():
     response = encode_packet(1, SEOJ, 0x71, {0x80: b""}, seoj=AIRCON)
     sock = udp_socket([(response, ("192.0.2.1", 3610))])
     with patch("socket.socket", return_value=sock):
-        assert EchonetClient(bind_port=0).set_aircon_state("192.0.2.1", power="off")
+        assert EchonetClient(bind_port=0).set_aircon_state("192.0.2.1", power="off").applied
     sock.bind.assert_not_called()
 
 
@@ -302,7 +302,7 @@ def test_plasmacluster_read(raw, expected):
 def test_plasmacluster_write(action, raw):
     client = EchonetClient()
     client._request = MagicMock(return_value={0xCF: b""})
-    assert client.set_aircon_state("192.0.2.1", plasmacluster=action)
+    assert client.set_aircon_state("192.0.2.1", plasmacluster=action).applied
     assert client._request.call_args.args[2:] == (0x61, {0xCF: raw})
 
 
@@ -311,7 +311,7 @@ def test_plasmacluster_write(action, raw):
 def test_purifier_modes(mode, code):
     client = EchonetClient()
     client._request = MagicMock(return_value={0xF3: b""})
-    assert client.set_air_purifier_state("192.0.2.1", mode=mode)
+    assert client.set_air_purifier_state("192.0.2.1", mode=mode).applied
     assert client._request.call_args.args[2:] == (0x61, {0xF3: bytes.fromhex("01010000" + code + "00" * 22)})
 
 
@@ -320,7 +320,7 @@ def test_humidification_write_and_read(action):
     client = EchonetClient()
     payload = bytes.fromhex("000900000000000000000000000000" + ("FF" if action == "on" else "00") + "0000000000000000000000")
     client._request = MagicMock(return_value={0xF3: b""})
-    assert client.set_air_purifier_state("192.0.2.1", humidification=action)
+    assert client.set_air_purifier_state("192.0.2.1", humidification=action).applied
     assert client._request.call_args.args[2:] == (0x61, {0xF3: payload})
     client._request.return_value = {0x80: b"0", 0xA0: b"A", 0xF3: payload}
     assert client.get_air_purifier_state("192.0.2.1").humidifying is (action == "on")
@@ -333,7 +333,7 @@ def test_purifier_all_settings_validate_before_write():
         client.set_air_purifier_state("192.0.2.1", volume="auto", humidification="on", mode="invalid")
     client._request.assert_not_called()
     client._request.return_value = {0xF3: b""}
-    assert client.set_air_purifier_state("192.0.2.1", humidification="on", mode="effective")
+    assert client.set_air_purifier_state("192.0.2.1", humidification="on", mode="effective").applied
     assert client._request.call_count == 2
 
 

@@ -5,10 +5,14 @@ services:
       dockerfile: Dockerfile
     container_name: sharp-aircon-controller
     restart: always
-    # VM と自宅 LAN をつなぐ IPsec（ヤマハ RTX）経由で、宅内のエアコンへ ECHONET Lite（UDP 3610）を直接送るため、
-    # host ネットワークモードを使う（docs/cloud_deployment_guide.md）。
+    # Tailscale 経由で自宅の HA に接続し、HA から要約専用の待受にアクセスする。
     network_mode: host
     environment:
+      - DEVICE_BACKEND=${DEVICE_BACKEND:-echonet}
+      - HA_URL=${HA_URL:-}
+      - HA_TOKEN=${HA_TOKEN:-}
+      - WEB_SUMMARY_HOST=${WEB_SUMMARY_HOST:-0.0.0.0}
+      - WEB_SUMMARY_PORT=${WEB_SUMMARY_PORT:-8001}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - SWITCHBOT_TOKEN=${SWITCHBOT_TOKEN}
       - SWITCHBOT_SECRET=${SWITCHBOT_SECRET}
@@ -16,7 +20,7 @@ services:
       - SHARP_AIR_PURIFIER_IP=${SHARP_AIR_PURIFIER_IP}
       - WEB_HOST=0.0.0.0
       - WEB_PORT=8000
-      - AUTO_TUNE_INTERVAL_MINUTES=30
+      - AUTO_TUNE_INTERVAL_MINUTES=${AUTO_TUNE_INTERVAL_MINUTES:-30}
       - MIN_CHANGE_INTERVAL_SECONDS=2400
       - MIN_MODE_CHANGE_INTERVAL_SECONDS=3600
       - DEADBAND_TEMP=0.6

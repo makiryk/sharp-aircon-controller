@@ -2,6 +2,7 @@ import copy
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from src.core.write_result import WriteResult
 from fastapi.testclient import TestClient
 
 from src.config import settings
@@ -13,8 +14,8 @@ from src.web.app import create_app
 def web(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
     controller = build_interface_controller(mock_mode=True)
-    controller.echonet_client.set_aircon_state = Mock(return_value=True)
-    controller.echonet_client.set_air_purifier_state = Mock(return_value=True)
+    controller.echonet_client.set_aircon_state = Mock(wraps=controller.echonet_client.set_aircon_state)
+    controller.echonet_client.set_air_purifier_state = Mock(wraps=controller.echonet_client.set_air_purifier_state)
     with TestClient(create_app(controller)) as client:
         yield client, controller
 
@@ -130,7 +131,7 @@ def test_configured_change_interval(web, monkeypatch):
 
 def test_device_failure_and_sensor_failure(web):
     client, controller = web
-    controller.echonet_client.set_aircon_state.return_value = False
+    controller.echonet_client.set_aircon_state.return_value = WriteResult(failed=["power"])
     assert client.post("/api/aircon/control", json={"power":"off"}).status_code == 503
     assert controller.last_change_time is None
     controller.aggregator.collect_snapshot = AsyncMock(side_effect=RuntimeError("offline"))
@@ -295,7 +296,7 @@ def test_alexa_invalid_action_and_failure(web):
     client, controller = web
     assert alexa(client, name="HumidifierIntent", action="invalid").json()["response"]["shouldEndSession"] is False
     controller.echonet_client.set_air_purifier_state.assert_not_called()
-    controller.echonet_client.set_aircon_state.return_value = False
+    controller.echonet_client.set_aircon_state.return_value = WriteResult(failed=["power"])
     assert "操作できません" in alexa(client, name="PlasmaclusterIntent", action="つけて").json()["response"]["outputSpeech"]["text"]
 
 

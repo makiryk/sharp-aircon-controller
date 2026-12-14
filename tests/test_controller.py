@@ -3,6 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 import pytest
+from src.core.write_result import WriteResult
 from src.adapters.echonet.client import EchonetClient
 from src.adapters.switchbot.client import SwitchBotClient
 from src.core.aggregator import ClimateAggregator
@@ -24,8 +25,9 @@ def daytime_clock(monkeypatch):
 
 def controller():
     client = Mock(spec=EchonetClient)
-    client.set_aircon_state.return_value = True
-    client.set_air_purifier_state.return_value = True
+    mock = EchonetClient(mock_mode=True)
+    client.set_aircon_state = Mock(wraps=mock.set_aircon_state)
+    client.set_air_purifier_state = Mock(wraps=mock.set_air_purifier_state)
     return AutoAirconController(AsyncMock(collect_snapshots=AsyncMock(return_value=[snapshot(23)])),
         GeminiDecisionEngine(mock_mode=True), SafetyGuard(), client)
 
@@ -56,7 +58,7 @@ async def test_write_interval_force():
 
 async def test_rejection_does_not_record_change():
     ctl = controller()
-    ctl.echonet_client.set_aircon_state.return_value = False
+    ctl.echonet_client.set_aircon_state.return_value = WriteResult(failed=["power"])
     with pytest.raises(RuntimeError):
         await ctl.run_once()
     assert ctl.last_change_time is None
@@ -108,7 +110,7 @@ async def test_spatial_deadband():
 async def test_partial_failure_keeps_interval():
     ctl = controller()
     ctl.ai_engine.evaluate_climate = AsyncMock(return_value=decision(target_temperature=27, air_purifier_airflow="med"))
-    ctl.echonet_client.set_air_purifier_state.return_value = False
+    ctl.echonet_client.set_air_purifier_state.return_value = WriteResult(failed=["volume"])
     with pytest.raises(RuntimeError):
         await ctl.run_once()
     assert ctl.last_change_time is not None
@@ -118,5 +120,5 @@ def test_purifier_protocol():
     from src.adapters.echonet.client import AIR_PURIFIER
     client = EchonetClient()
     client._request = Mock(return_value={0xA0: b""})
-    assert client.set_air_purifier_state("127.0.0.2", volume="med")
+    assert client.set_air_purifier_state("127.0.0.2", volume="med").applied
     client._request.assert_called_once_with("127.0.0.2", AIR_PURIFIER, 0x61, {0xA0: b"\x33"})

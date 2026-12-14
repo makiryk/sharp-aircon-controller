@@ -22,6 +22,12 @@ class ClimateAggregator:
         self.switchbot_client = switchbot_client
         self._cache = {}
         self._humidity_estimate_warned = set()
+        self.on_read = None
+
+    def invalidate(self, key, ip):
+        for d in self.layout.devices:
+            if d.id == key or (d.type == "sharp_air_purifier" and (d.ip_address or settings.sharp_air_purifier_ip) == ip):
+                self._cache.pop(d.id, None)
 
     @staticmethod
     def _timestamp(value, now):
@@ -34,7 +40,6 @@ class ClimateAggregator:
         return value
 
     async def _collect(self, device):
-        now = datetime.now(timezone.utc)
         try:
             if device.type == "sharp_aircon":
                 value = await asyncio.to_thread(self.echonet_client.get_aircon_state,
@@ -49,6 +54,7 @@ class ClimateAggregator:
                 temp, humidity = value["temperature"], value["humidity"]
             else:
                 return None
+            now = datetime.now(timezone.utc)
             timestamp = self._timestamp(value.get("timestamp") if isinstance(value, dict) else getattr(value, "timestamp", None), now)
             if now - timestamp >= self.MAX_AGE or timestamp > now + timedelta(seconds=60):
                 raise ValueError("Stale or future measurement")
@@ -61,7 +67,8 @@ class ClimateAggregator:
             self._cache[device.id] = result
             return result
         except Exception as exc:
-            logger.warning("Sensor %s unavailable: %s", device.id, exc)
+            now = datetime.now(timezone.utc)
+            logger.warning("センサー %s を取得できません: %s", device.id, exc)
             cached = self._cache.get(device.id)
             if cached and now - cached[4] < self.MAX_AGE:
                 value = cached[1]
@@ -100,6 +107,9 @@ class ClimateAggregator:
                     name=d.name,
                     stale=True,
                 ))
+        if self.on_read:
+            purifiers = {r[0].id: r[1] for r in readings if r[0].type == "sharp_air_purifier"}
+            self.on_read(aircons, purifiers=purifiers)
         return readings, aircons
 
     async def collect_snapshot(self) -> ClimateSpatialSnapshot:

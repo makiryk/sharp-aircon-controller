@@ -11,6 +11,7 @@ if __package__ in (None, ""):
 
 from fastapi.encoders import jsonable_encoder
 from mcp.server.fastmcp import FastMCP
+from src.config import settings
 from src.core.interface_service import InterfaceService, build_interface_controller
 from src.domain.aircon import AirconControlCommand
 
@@ -52,7 +53,7 @@ def create_server(controller=None, mock_mode=False) -> FastMCP:
                               temperature: Optional[float] = None, air_volume: Optional[str] = None,
                               air_direction: Optional[str] = None, device_id: Optional[str] = None) -> dict:
         """エアコンを設定。複数台あるときは device_id（get_aircon_state の aircons[].device_id）が必須。
-        温度は18〜30℃の整数、upperはhorizontalに変換します。"""
+        HA 経由で停止中にモードを指定するときは power="on" も指定してください。温度は18〜30℃の整数、upperはhorizontalに変換します。"""
         command = AirconControlCommand(power=power, mode=mode, target_temperature=temperature,
                                        air_volume=air_volume, air_direction=air_direction)
         return jsonable_encoder(await operations().control(command, device_id))
@@ -95,4 +96,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="SHARP MCP stdioサーバー")
     parser.add_argument("--mock", action="store_true")
     args = parser.parse_args()
-    create_server(mock_mode=args.mock).run(transport="stdio")
+    controller = None
+    if settings.device_backend == "homeassistant" and not (args.mock or settings.mock_mode):
+        controller = build_interface_controller()
+    create_server(controller=controller, mock_mode=args.mock).run(transport="stdio")

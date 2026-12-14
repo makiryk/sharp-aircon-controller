@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from src.core.write_result import WriteResult
 
 from src.config import settings
 from src.core import review_engine as review_module
@@ -517,7 +518,7 @@ async def test_a_stop_during_the_aircon_write_keeps_the_purifier_unwritten(revie
 
     def aircon_write(ip, **values):
         ctl.set_auto_control(False)
-        return True
+        return WriteResult(applied=["temp"])
     ctl.echonet_client.set_aircon_state.side_effect = aircon_write
     await ctl.run_once(automatic=True)
     ctl.echonet_client.set_aircon_state.assert_called_once()

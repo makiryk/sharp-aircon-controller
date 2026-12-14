@@ -18,6 +18,8 @@ from src.core.review_engine import GeminiReviewEngine, ReviewOutcome
 from src.core.season import is_cold_season
 from src.core.safety_guard import SafetyGuard
 from src.adapters.echonet.client import EchonetClient
+from src.adapters.homeassistant.client import HomeAssistantClient
+from src.core.write_result import PREVIOUS, STOPPED, WriteResult
 from src.domain.climate import AirconState, AirPurifierState, ClimateSpatialSnapshot
 from src.domain.aircon import AIControlDecision, AirconControlCommand
 
@@ -127,7 +129,7 @@ class AutoAirconController:
     """Each aircon is decided and written independently, with its own anti-chattering interval."""
 
     def __init__(self, aggregator: ClimateAggregator, ai_engine: GeminiDecisionEngine,
-                 safety_guard: SafetyGuard, echonet_client: EchonetClient,
+                 safety_guard: SafetyGuard, echonet_client: EchonetClient | HomeAssistantClient,
                  review_engine: Optional[GeminiReviewEngine] = None):
         self.aggregator, self.ai_engine = aggregator, ai_engine
         self.review_engine = review_engine
@@ -144,6 +146,46 @@ class AutoAirconController:
         # Bumped on every stop/start, so a decision made before a stop is never written after it
         self.auto_control_generation: int = 0
         self._lock = asyncio.Lock()
+        self.cache_generation = 0
+        self.units = {}
+        self.summary_review = None
+        self.last_cycle = self.last_read_cycle = None
+        self.cycle_minutes = settings.auto_tune_interval_minutes
+        if isinstance(aggregator, ClimateAggregator):
+            aggregator.on_read = self.remember_reads
+
+    def remember_reads(self, aircons, snapshots=(), purifiers=None):
+        now = datetime.now(JST)
+        rooms = {aircon_key(s.aircon): s.human_zone_temp for s in snapshots}
+        for ac in aircons:
+            key = aircon_key(ac)
+            row = self.units.setdefault(key, {})
+            row.update(read_at=now, read_ok=not ac.stale, is_on=ac.is_on,
+                       mode=ac.operation_mode if ac.mode_known else "unknown",
+                       target=ac.target_temperature, room_temp=rooms.get(key, ac.internal_temperature))
+        if purifiers is not None:
+            for d in self.aggregator.layout.devices:
+                if d.type == "sharp_air_purifier":
+                    fan = purifiers.get(d.id)
+                    self.units.setdefault(d.id, {}).update(
+                        read_at=now, read_ok=fan is not None and not fan.stale,
+                        is_on=fan.is_on if fan else None, room_temp=fan.temperature if fan else None)
+
+    def decision_error(self, key):
+        self.units.setdefault(key, {}).update(decided_at=datetime.now(JST), outcome="error",
+                                               message="判断に失敗しました", problem=True)
+
+    async def _snapshots(self):
+        try:
+            snapshots = await self.aggregator.collect_snapshots()
+        except Exception:
+            if isinstance(self.aggregator, ClimateAggregator):
+                for d in self.aggregator.layout.devices:
+                    if d.type == "sharp_aircon":
+                        self.decision_error(d.id)
+            raise
+        self.remember_reads([s.aircon for s in snapshots], snapshots)
+        return snapshots
 
     def set_auto_control(self, enabled: bool) -> bool:
         self.auto_control_enabled = enabled
@@ -219,17 +261,24 @@ class AutoAirconController:
                       automatic=False) -> List[Tuple[ClimateSpatialSnapshot, AIControlDecision]]:
         if self.review_mode(automatic, force, dry_run, user_feedback):
             return await self._run_all_reviewed()
+        generation = self.auto_control_generation
+
+        def still_ok():
+            return self.auto_control_enabled and generation == self.auto_control_generation
+
         async with self._lock:
-            snapshots = await self.aggregator.collect_snapshots()
+            snapshots = await self._snapshots()
             room = user_feedback.get("room") if isinstance(user_feedback, dict) else getattr(user_feedback, "room", None)
             snapshots = select_room_snapshots(snapshots, room)
             results, errors = [], []
             for snapshot in snapshots:
                 try:
-                    results.append((snapshot, await self._run_unit(snapshot, force, dry_run, user_feedback)))
+                    results.append((snapshot, await self._run_unit(
+                        snapshot, force, dry_run, user_feedback, still_ok if automatic else None)))
                 except Exception as exc:  # one failing unit must not stop the others
                     logger.warning("エアコン %s の制御に失敗: %s", aircon_key(snapshot.aircon), exc)
                     errors.append(exc)
+                    self.decision_error(aircon_key(snapshot.aircon))
             if results:
                 self.last_snapshot, self.last_decision = results[0]
             if errors:
@@ -242,13 +291,14 @@ class AutoAirconController:
         pending, errors = [], []
         generation = self.auto_control_generation  # before anything is read: a stop from here on wins
         async with self._lock:
-            snapshots = await self.aggregator.collect_snapshots()
+            snapshots = await self._snapshots()
             for snapshot in snapshots:
                 try:
                     pending.append(await self._propose(snapshot, generation))
                 except Exception as exc:  # one failing unit must not stop the others
                     logger.warning("エアコン %s の提案に失敗: %s", aircon_key(snapshot.aircon), exc)
                     errors.append(exc)
+                    self.decision_error(aircon_key(snapshot.aircon))
         for unit in pending:
             if unit.skip is None and not self._still_automatic(unit):
                 unit.skip = "auto_off"  # stopped meanwhile: the result would be discarded, so do not pay for it
@@ -266,6 +316,7 @@ class AutoAirconController:
                 except Exception as exc:
                     logger.warning("エアコン %s の制御に失敗: %s", unit.key, exc)
                     errors.append(exc)
+                    self.decision_error(unit.key)
             if results:
                 self.last_snapshot, self.last_decision = results[0]
         if errors:
@@ -351,6 +402,9 @@ class AutoAirconController:
             return round((datetime.now(timezone.utc) - value).total_seconds() / 60) if value else None
 
         snapshot_data = asdict(snapshot)
+        for ac in [snapshot_data["aircon"], *snapshot_data["aircons"]]:
+            if not ac["mode_known"]:
+                ac["operation_mode"] = "unknown"
         household = snapshot.household.model_dump() if snapshot.household else None
         if household:
             household.pop("notes", None)  # free text stays out of the reviewer's reasoning (spec 5.4)
@@ -465,10 +519,12 @@ class AutoAirconController:
         if review is not None:
             extra["review"].update(model=review.model, verdict=review.verdict, elapsed_ms=review.elapsed_ms,
                                    reasoning=(review.reasoning or "")[:600], error=review.error)
-        written, skipped = False, []
+        written, skipped = WriteResult(), []
+        if reason == "auto_off":
+            written.dropped.update(dict.fromkeys(_set_commands(unit.effective.commands) or ["control"], STOPPED))
         try:
-            written = await self._write(decision, snapshot, key, False, still_ok=lambda: self._still_automatic(unit),
-                                        skipped=skipped)
+            await self._write(written, decision, snapshot, False, still_ok=lambda: self._still_automatic(unit),
+                              skipped=skipped)
         except Exception as exc:
             self._log_decision(snapshot, decision, key, False, False, None, written, error=error_text(exc),
                                extra=extra)
@@ -492,14 +548,14 @@ class AutoAirconController:
         return (await self.run_all(force=force, dry_run=dry_run, user_feedback=user_feedback,
                                    automatic=automatic))[0]
 
-    async def _run_unit(self, snapshot: ClimateSpatialSnapshot, force: bool, dry_run: bool, user_feedback=None) -> AIControlDecision:
+    async def _run_unit(self, snapshot: ClimateSpatialSnapshot, force: bool, dry_run: bool, user_feedback=None, still_ok=None) -> AIControlDecision:
         key = aircon_key(snapshot.aircon)
         decision = await self.ai_engine.evaluate_climate(snapshot, **({"user_preference": user_feedback} if user_feedback is not None else {}))
         decision = decision.model_copy(deep=True)
         decision, _ = self._guard(decision, snapshot, key, force, user_feedback)
-        written = False
+        written = WriteResult()
         try:
-            written = await self._write(decision, snapshot, key, dry_run)
+            await self._write(written, decision, snapshot, dry_run, still_ok)
         except Exception as exc:
             self._log_decision(snapshot, decision, key, force, dry_run, user_feedback, written, error=error_text(exc))
             raise
@@ -515,6 +571,8 @@ class AutoAirconController:
         if decision.commands.plasmacluster == "keep":
             decision.commands.plasmacluster = None
         self._keep_stopped_unit_quiet(decision, snapshot)
+        if not snapshot.aircon.mode_known and decision.commands.mode is None:
+            decision.commands.target_temperature = None
         # B3 supports integer Celsius; round toward the present setting.
         target = decision.commands.target_temperature
         if target is not None and math.isfinite(target):
@@ -574,49 +632,73 @@ class AutoAirconController:
                 round(decision.commands.target_temperature)))
         return decision, forced_heat and decision.commands.mode == "heat"
 
-    async def _write(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot, key: str, dry_run: bool,
-                     still_ok=None, skipped: Optional[list] = None) -> bool:
-        """still_ok (automatic cycles only) is asked before each device write, so a stop made while the
-        aircon write is in flight keeps the purifier write from starting."""
-        written = False
-        if decision.should_change and not dry_run:
-            command = decision.commands
-            airflow = command.air_purifier_airflow
-            purifier_change = any((airflow, command.purifier_humidification, command.purifier_mode))
-            if purifier_change and not snapshot.air_purifier:
-                raise RuntimeError("Air purifier state unavailable")
-            ac_values = dict(power=command.power, mode=command.mode, temp=command.target_temperature,
-                             volume=command.air_volume, direction=command.air_direction)
-            if command.plasmacluster and command.plasmacluster != "keep":
-                ac_values["plasmacluster"] = command.plasmacluster
-            if any(v is not None for v in ac_values.values()):
-                if still_ok is not None and not still_ok():
-                    if skipped is not None:
-                        skipped.append("aircon")
-                    return written
-                ok = await asyncio.to_thread(self.echonet_client.set_aircon_state,
-                    snapshot.aircon.ip_address or settings.sharp_aircon_ip, **ac_values)
-                if not ok:
-                    raise RuntimeError("Aircon command rejected")
+    async def send_commands(self, result, command, aircon, purifier, still_ok=None, skipped=None, baseline=None):
+        client = self.echonet_client
+        ha = isinstance(client, HomeAssistantClient)
+        if ha and (command.purifier_humidification or command.purifier_mode):
+            raise ValueError("HA 経由では加湿とモードの切り替えはできません")
+        ac = dict(power=command.power, mode=command.mode, temp=command.target_temperature,
+                  volume=command.air_volume, direction=command.air_direction)
+        if command.plasmacluster and command.plasmacluster != "keep":
+            ac["plasmacluster"] = command.plasmacluster
+        fan = dict(volume=command.air_purifier_airflow)
+        if command.purifier_humidification:
+            fan["humidification"] = command.purifier_humidification
+        if command.purifier_mode:
+            fan["mode"] = command.purifier_mode
+        if any(fan.values()) and not purifier:
+            raise RuntimeError("空気清浄機の状態がありません")
+        for device, values, prefix in ((aircon, ac, ""), (purifier, fan, "purifier.")):
+            fields = [k for k, v in values.items() if v is not None]
+            if not fields:
+                continue
+            if result.failed or result.unknown:
+                result.dropped.update({prefix + k: PREVIOUS for k in fields})
+                continue
+            if still_ok is not None and not still_ok():
+                if skipped is not None and not skipped:
+                    skipped.append("purifier" if result.applied else "aircon")
+                result.dropped.update({prefix + k: STOPPED for k in fields})
+                continue
+            if prefix:
+                method = client.set_air_purifier_state
+                key = purifier_key(device)
+                ip = device.ip_address if ha else device.ip_address or settings.sharp_air_purifier_ip
+            else:
+                method = client.set_aircon_state
+                key = aircon_key(device)
+                ip = device.ip_address if ha else device.ip_address or settings.sharp_aircon_ip
+            if ha:
+                values["still_ok"] = still_ok
+            try:
+                part = await asyncio.to_thread(method, ip, **values)
+            except Exception:
+                result.failed.extend(prefix + k for k in fields)
+                raise
+            result.merge(part, prefix)
+            if prefix and isinstance(self.aggregator, ClimateAggregator):
+                for d in self.aggregator.layout.devices:
+                    if d.type == "sharp_air_purifier" and (d.ip_address or settings.sharp_air_purifier_ip) == ip:
+                        report = part.report()
+                        self.units.setdefault(d.id, {}).update(decided_at=datetime.now(JST),
+                            outcome=report["outcome"], problem=report["problem"])
+            if part.applied or part.unknown:
                 self.record_change(key)
-                if command.mode is not None or command.power is not None:
-                    self.record_mode_change(key)
-                # Deadband baseline = conditions at the last successful write (not merely the last cycle).
-                self._last_control_snapshots[key] = snapshot
-                written = True
-            if purifier_change:
-                if still_ok is not None and not still_ok():
-                    if skipped is not None:
-                        skipped.append("aircon" if not written else "purifier")
-                    return written
-                extras = {k: v for k, v in dict(humidification=command.purifier_humidification, mode=command.purifier_mode).items() if v is not None}
-                ok = await asyncio.to_thread(self.echonet_client.set_air_purifier_state,
-                    snapshot.air_purifier.ip_address or settings.sharp_air_purifier_ip, volume=airflow, **extras)
-                if not ok:
-                    raise RuntimeError("Air purifier command rejected")
-                self.record_change(purifier_key(snapshot.air_purifier))
-                written = True
-        return written
+                if not prefix:
+                    if {"mode", "power"}.intersection(part.applied + part.unknown):
+                        self.record_mode_change(key)
+                    if baseline is not None:
+                        self._last_control_snapshots[key] = baseline
+                self.cache_generation += 1
+                if isinstance(self.aggregator, ClimateAggregator):
+                    self.aggregator.invalidate(key, ip)
+            if part.failed and not ha and baseline is not None:
+                raise RuntimeError("Air purifier command rejected" if prefix else "Aircon command rejected")
+
+    async def _write(self, result, decision, snapshot, dry_run, still_ok=None, skipped=None):
+        if decision.should_change and not dry_run:
+            await self.send_commands(result, decision.commands, snapshot.aircon, snapshot.air_purifier,
+                                     still_ok, skipped, snapshot)
 
     def _apply_season_guard(self, decision: AIControlDecision, snapshot: ClimateSpatialSnapshot,
                             user_feedback, key: str, force: bool):
@@ -643,7 +725,7 @@ class AutoAirconController:
             command.target_temperature = command.air_volume = command.air_direction = None
             decision.reasoning += "。寒い季節のため冷房・除湿への切り替えは行いません"
         start_rejected = (command.power == "on" and not aircon.is_on and command.mode is None
-                          and (rejected or cooling_now))
+                          and (rejected or cooling_now or not aircon.mode_known))
         if start_rejected:
             # Would start the unit in its last cooling/drying mode; nothing else may be sent to it either.
             command.power = command.target_temperature = command.air_volume = command.air_direction = None
@@ -712,14 +794,21 @@ class AutoAirconController:
         return forced
 
     def _log_decision(self, snapshot: ClimateSpatialSnapshot, decision: AIControlDecision, key: str,
-                      force: bool, dry_run: bool, user_feedback, written: bool, error: Optional[str] = None,
+                      force: bool, dry_run: bool, user_feedback, written: WriteResult, error: Optional[str] = None,
                       extra: Optional[dict] = None):
         """Append one JSON line per decision so mode choices can be reviewed later."""
+        report = written.report()
+        if error and not (written.applied or written.failed or written.unknown):
+            report.update(outcome="error", problem=True)
+        self.units.setdefault(key, {}).update(
+            decided_at=datetime.now(JST), outcome=report["outcome"], problem=report["problem"],
+            message=(decision.user_message_ja or decision.reasoning)[:200])
+        extra = {**(extra or {}), **report}
         path = settings.decision_log_path
         if not path:
             return
         try:  # a logging failure must never stop control (nor hide the original error)
-            self._append_decision(Path(path), snapshot, decision, key, force, dry_run, user_feedback, written, error,
+            self._append_decision(Path(path), snapshot, decision, key, force, dry_run, user_feedback, report["written"], error,
                                   extra)
         except Exception as exc:
             logger.warning("判断ログを書けませんでした: %s", exc)
@@ -766,14 +855,22 @@ class AutoAirconController:
         while not stop_event.is_set():
             try:
                 if self.auto_control_enabled:
+                    self.last_cycle = datetime.now(JST)
                     await self.run_all(automatic=True)
                 else:
                     logger.info("リアルタイムAI制御は停止中です")
+                    self.last_read_cycle = datetime.now(JST)
+                    async with self._lock:
+                        snapshots = await self.aggregator.collect_snapshots()
+                        self.remember_reads([s.aircon for s in snapshots], snapshots)
             except Exception:
                 logger.exception("自動運転の実行に失敗しました。次回再試行します")
+            if self.summary_review is not None:
+                self.summary_review = self.review_status()
             wait_minutes = (settings.sleep_auto_tune_interval_minutes if is_sleep_time()
                             else settings.auto_tune_interval_minutes if interval_minutes is None
                             else interval_minutes)
+            self.cycle_minutes = wait_minutes
             if not math.isfinite(wait_minutes) or wait_minutes <= 0:
                 raise ValueError("Interval must be positive")
             try:

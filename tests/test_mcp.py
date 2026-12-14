@@ -18,7 +18,7 @@ from src.mcp.server import create_server
 def server(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
     controller = build_interface_controller(mock_mode=True)
-    controller.echonet_client.set_aircon_state = Mock(return_value=True)
+    controller.echonet_client.set_aircon_state = Mock(wraps=controller.echonet_client.set_aircon_state)
     return create_server(controller), controller
 
 
@@ -103,7 +103,7 @@ async def test_stdio_real_client_handshake(entry, tmp_path):
     ("purifier_mode", {"mode": "effective"}, "mode", "effective")])
 async def test_new_control_tools(server, tool, args, field, value):
     mcp, controller = server
-    controller.echonet_client.set_air_purifier_state = Mock(return_value=True)
+    controller.echonet_client.set_air_purifier_state = Mock(wraps=controller.echonet_client.set_air_purifier_state)
     result = structured(await mcp.call_tool(tool, args))
     assert result["success"]
     mock = controller.echonet_client.set_aircon_state if tool == "aircon_plasmacluster" else controller.echonet_client.set_air_purifier_state

@@ -4,6 +4,7 @@ import math
 import socket
 import time
 from threading import Lock
+from src.core.write_result import WriteResult
 from src.domain.climate import AirconState, AirPurifierState
 
 EHD = bytes.fromhex("1081")
@@ -211,12 +212,13 @@ class EchonetClient:
             if not math.isfinite(temp) or not 0 <= temp <= 50 or int(temp) != temp:
                 raise ValueError("ECHONET B3 requires integer Celsius in 0..50")
             p[0xB3] = bytes([int(temp)])
-        if not p:
-            return True
-        if self.mock_mode:
-            return True
-        result = self._request(ip, AIRCON, 0x61, p)
-        return all(data == b"" for data in result.values())
+        fields = [k for k, v in dict(power=power, mode=mode, temp=temp, volume=volume,
+                                      direction=direction, plasmacluster=plasmacluster).items() if v is not None]
+        if p and not self.mock_mode:
+            result = self._request(ip, AIRCON, 0x61, p)
+            if any(data != b"" for data in result.values()):
+                return WriteResult(failed=fields)
+        return WriteResult(applied=fields)
 
     def set_air_purifier_state(self, ip, volume=None, humidification=None, mode=None):
         writes = []
@@ -229,13 +231,12 @@ class EchonetClient:
                 if value not in mapping:
                     raise ValueError("Unsupported air purifier setting")
                 writes.append({0xF3: mapping[value]})
-        if self.mock_mode:
-            return True
-        for properties in writes:
+        fields = [k for k, v in dict(volume=volume, humidification=humidification, mode=mode).items() if v is not None]
+        for properties in ([] if self.mock_mode else writes):
             result = self._request(ip, AIR_PURIFIER, 0x61, properties)
             if any(data != b"" for data in result.values()):
-                return False
-        return True
+                return WriteResult(failed=fields)
+        return WriteResult(applied=fields)
 
     def get_air_purifier_state(self, ip):
         if self.mock_mode:
