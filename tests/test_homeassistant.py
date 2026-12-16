@@ -211,37 +211,43 @@ def test_validate_before_post(ha, bad):
 def test_freshness(ha):
     del ha.data["sensor.out"]
     ha.data["switch.p"]["state"] = "unknown"
-    # last_updated が古くても last_reported が新しければ stale にならない
-    ha.ac["last_updated"] = stamp(-3600)
-    ha.ac["last_reported"] = stamp()
+    # 統合は値が変わったときしか書かない。何時間も変わっていなくても、読めていれば今の値
+    for key in ("last_changed", "last_updated", "last_reported"):
+        ha.ac[key] = stamp(-40000)
+    before = datetime.now(timezone.utc)
     state = ha.client.get_aircon_state(AC)
     assert not state.stale and state.plasmacluster is None and state.outdoor_temperature is None
     assert state.air_volume == "med" and state.ip_address == AC
-    # 逆に last_updated が新しくても last_reported が古ければ鮮度切れ
-    ha.ac["last_updated"] = stamp()
-    for seconds in (-900, 61):
-        ha.ac["last_reported"] = stamp(seconds)
+    assert before <= state.timestamp <= datetime.now(timezone.utc)
+    # 機器と通信できないと、統合が unavailable にする
+    for value in ("unavailable", "unknown"):
+        ha.ac["state"] = value
         with pytest.raises(ValueError):
             ha.client.get_aircon_state(AC)
-    del ha.ac["last_reported"]
-    with pytest.raises(ValueError, match="last_reported"):
-        ha.connect()
 
 
-async def test_aux_cache(ha, monkeypatch):
-    old = ha.data["sensor.t"]["last_reported"] = stamp(-840)
-    ha.data["binary_sensor.d"]["state"] = "unavailable"
-    device = ha.layout.devices[1]
-    state = (await ha.agg._collect(device))[1]
-    assert state.timestamp.isoformat() == old and state.air_quality is None and not state.stale
-    del ha.data["fan.a"]
-    assert (await ha.agg._collect(device))[1].stale
+async def test_unchanged_for_hours_stays_controllable(ha):
+    for row in ha.data.values():
+        row.update(last_changed=stamp(-40000), last_updated=stamp(-40000), last_reported=stamp(-40000))
+    for device in ha.layout.devices:
+        value = (await ha.agg._collect(device))[1]
+        assert not value.stale
+    assert value.temperature == 24 and value.humidity == 45 and value.air_quality == "clean"
+
+
+async def test_unavailable_goes_stale(ha, monkeypatch):
+    readings = {d.id: await ha.agg._collect(d) for d in ha.layout.devices}
+    ha.ac["state"] = ha.data["fan.a"]["state"] = "unavailable"
+    for device in ha.layout.devices:
+        row = await ha.agg._collect(device)
+        assert row[1].stale and row[4] == readings[device.id][4]  # キャッシュの時刻は延びない
     class Later(datetime):
         @classmethod
         def now(cls, tz=None):
-            return datetime.now(tz) + timedelta(seconds=61)
+            return datetime.now(tz) + timedelta(minutes=15)
     monkeypatch.setattr("src.core.aggregator.datetime", Later)
-    assert await ha.agg._collect(device) is None
+    for device in ha.layout.devices:
+        assert await ha.agg._collect(device) is None
 
 
 def test_fan(ha):

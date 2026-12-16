@@ -1,0 +1,20 @@
+{
+  "sharp_aircon_living": {
+    "climate": "climate.living_aircon",
+    "plasmacluster": "switch.living_aircon_air_purification_mode_setting",
+    "outdoor_temperature": "sensor.living_aircon_measured_outdoor_air_temperature"
+  },
+  "sharp_aircon_bedroom": {
+    "climate": "climate.bedroom_aircon",
+    "plasmacluster": "switch.bedroom_aircon_air_purification_mode_setting",
+    "outdoor_temperature": "sensor.bedroom_aircon_measured_outdoor_air_temperature"
+  },
+  "sharp_air_purifier_living": {
+    "fan": "fan.living_air_purifier",
+    "temperature": "sensor.living_air_purifier_temperature",
+    "humidity": "sensor.living_air_purifier_humidity",
+    "pm25": "sensor.living_air_purifier_pm2_5",
+    "air_pollution": "binary_sensor.living_air_purifier_air_pollution_detection_status",
+    "illuminance": "binary_sensor.living_air_purifier_illuminance"
+  }
+}

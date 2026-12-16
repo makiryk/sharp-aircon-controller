@@ -9,7 +9,7 @@ LOGIN_USER="${SUDO_USER:-ubuntu}"
 echo "== apt"
 apt-get update -q
 apt-get -y -q -o Dpkg::Options::=--force-confold upgrade
-apt-get -y -q install strongswan-swanctl charon-systemd iptables-persistent curl
+apt-get -y -q install curl
 
 echo "== swap（メモリ 2GB 未満のときだけ）"
 if [ "$(awk '/MemTotal/{print $2}' /proc/meminfo)" -lt 2000000 ] && [ ! -f /swapfile ]; then
@@ -32,18 +32,4 @@ fi
 # docker build もできなくなる（2026-11-01 に発生）。VM は OCI の DNS だけを使う。
 tailscale set --accept-dns=false 2>/dev/null || true
 
-echo "== iptables（OCI のイメージは 22 以外を REJECT するので、IKE と ESP を REJECT の前に入れる）"
-allow() {
-    if ! iptables -C INPUT "$@" -j ACCEPT 2>/dev/null; then
-        pos=$(iptables -L INPUT --line-numbers -n | awk '$2=="REJECT"{print $1; exit}')
-        iptables -I INPUT "${pos:-1}" "$@" -j ACCEPT
-    fi
-}
-allow -p udp --dport 500
-allow -p udp --dport 4500
-allow -p esp
-netfilter-persistent save
-
-echo "== strongSwan"
-systemctl enable --now strongswan
 echo "done"

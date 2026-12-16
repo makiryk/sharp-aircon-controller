@@ -4,13 +4,12 @@ import logging
 import math
 import re
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
 from src.config import PROJECT_ROOT
-from src.core.aggregator import ClimateAggregator
 from src.core.write_result import PREVIOUS, STOPPED, WriteResult
 from src.domain.climate import AirconState, AirPurifierState
 
@@ -64,15 +63,8 @@ class HomeAssistantClient:
             except (httpx.HTTPError, ValueError):
                 logger.warning("HA の %s を起動時に確認できません", entity)
                 continue
-            if not data.get("last_reported"):
-                raise ValueError(f"HA の {entity} に last_reported がありません")
             if entity.startswith("climate.") and data.get("state") in MODES.values():
-                try:
-                    self._timestamp(entity, data)
-                except ValueError:
-                    logger.warning("HA の %s の測定時刻を確認できません", entity)
-                else:
-                    self._remember(entity, "fan" if data["state"] == "fan_only" else data["state"])
+                self._remember(entity, "fan" if data["state"] == "fan_only" else data["state"])
 
     @staticmethod
     def build_table(layout):
@@ -116,32 +108,22 @@ class HomeAssistantClient:
             raise ValueError("HA の応答が不正です")
         return data
 
-    @staticmethod
-    def _timestamp(entity, data):
-        try:
-            stamp = datetime.fromisoformat(str(data.get("last_reported")).replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError(f"{entity} の測定時刻が不正です") from exc
-        if stamp.tzinfo is None or not -timedelta(seconds=60) <= datetime.now(timezone.utc) - stamp < ClimateAggregator.MAX_AGE:
-            raise ValueError(f"{entity} の測定時刻が範囲外です")
-        return stamp
-
     def _read(self, entity, timeout=None):
+        """状態と属性。HA の統合は値が変わったときしか書かないので、last_reported の古さでは鮮度を判定しない。
+        機器と通信できなければ統合が unavailable にし、呼び出し側が読み取りの失敗にする（設計 3.3）。"""
         data = self._get(entity, timeout)
-        return data.get("state"), data.get("attributes") or {}, self._timestamp(entity, data)
+        return data.get("state"), data.get("attributes") or {}
 
-    def _aux(self, row, key, times=None):
+    def _aux(self, row, key):
         if key not in row:
             return None
         try:
-            state, _, stamp = self._read(row[key])
+            state, _ = self._read(row[key])
             if DOMAINS[key] != "sensor":
                 return {"on": True, "off": False}[state]
             value = number(state)
             if key == "humidity" and not 0 <= value <= 100:
                 raise ValueError
-            if times is not None:
-                times.append(stamp)
             return value
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             logger.warning("HA の補助値 %s を取得できません", row[key])
@@ -163,7 +145,8 @@ class HomeAssistantClient:
     def get_aircon_state(self, ip):
         row = self._row(ip, "climate")
         entity = row["climate"]
-        state, attrs, stamp = self._read(entity)
+        read_at = datetime.now(timezone.utc)
+        state, attrs = self._read(entity)
         if state == "off":
             mode = self.modes.get(entity, "other")
         elif state in MODES.values():
@@ -179,17 +162,18 @@ class HomeAssistantClient:
         return AirconState(state != "off", mode, target if target is not None and 0 <= target <= 50 else None,
                            FANS.get(attrs.get("fan_mode"), "auto"), None, current,
                            self._aux(row, "outdoor_temperature"), ip, mode_known=mode != "other",
-                           plasmacluster=self._aux(row, "plasmacluster"), timestamp=stamp)
+                           plasmacluster=self._aux(row, "plasmacluster"), timestamp=read_at)
 
     def _fan(self, entity):
-        state, attrs, stamp = self._read(entity)
+        state, attrs = self._read(entity)
         if state not in ("on", "off"):
             raise ValueError("空気清浄機の状態が不明です")
-        return state, attrs, stamp
+        return state, attrs
 
     def get_air_purifier_state(self, ip):
         row = self._row(ip, "fan")
-        state, attrs, stamp = self._fan(row["fan"])
+        read_at = datetime.now(timezone.utc)
+        state, attrs = self._fan(row["fan"])
         level = 0
         if attrs.get("preset_mode") != "auto":
             try:
@@ -198,13 +182,12 @@ class HomeAssistantClient:
                     level = max(1, int(value / 12.5 + 0.5))
             except ValueError:
                 pass
-        times = []
-        temp = self._aux(row, "temperature", times)
-        humidity = self._aux(row, "humidity", times)
+        temp = self._aux(row, "temperature")
+        humidity = self._aux(row, "humidity")
         return AirPurifierState(state == "on", LEVELS[level], temp, humidity,
             {True: "dirty", False: "clean"}.get(self._aux(row, "air_pollution")), ip,
             illuminance={True: "bright", False: "dark"}.get(self._aux(row, "illuminance")),
-            pm25=self._aux(row, "pm25"), timestamp=min(times, default=stamp))
+            pm25=self._aux(row, "pm25"), timestamp=read_at)
 
     def _post(self, service, body, still_ok):
         for attempt in range(2):
@@ -227,7 +210,7 @@ class HomeAssistantClient:
             if stop_confirm.wait(self.poll_interval):
                 return None
             try:
-                state, _, _ = self._read(entity, self.read_timeout)
+                state, _ = self._read(entity, self.read_timeout)
                 if stop_confirm.is_set():
                     return None
                 if state == expected:
@@ -311,7 +294,7 @@ class HomeAssistantClient:
         if volume != "auto" and volume not in PERCENT:
             raise ValueError("空気清浄機の風量が不正です")
         try:
-            state, _, _ = self._fan(entity)
+            state, _ = self._fan(entity)
         except (httpx.HTTPError, ValueError):
             logger.warning("空気清浄機の状態を確認できないため、風量を送信しません")
             return WriteResult(failed=["volume"])
