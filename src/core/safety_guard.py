@@ -42,21 +42,17 @@ class SafetyGuard:
         current = current_aircon.target_temperature
         if target is not None:
             bounds = self.heat_temp_range if mode == "heat" else self.cool_temp_range
-            if current is None:
-                # No reference for a ±1℃ step (e.g. auto mode reports B3 as undefined). Only an explicit
-                # switch to cool/heat may carry an absolute setting, clamped to the safe range.
-                if command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode:
-                    target = min(max(target, bounds[0]), bounds[1])
-                    if target != command.target_temperature:
-                        result.reasoning += "。設定温度を安全範囲に補正しました"
-                else:
-                    target = None
-                    result.reasoning += "。現在の設定温度が不明（自動運転など）のため温度は変更しません"
-            elif not math.isfinite(current):
-                result.should_change = False
-                result.reasoning += "。現在の設定温度が無効です"
-                return result
-            elif command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode:
+            if not current_aircon.mode_known and command.mode in (None, "keep"):
+                target = None
+                result.reasoning += "。現在の運転モードが不明のため温度は変更しません"
+            elif (current is None or not math.isfinite(current)) and not (
+                    command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode):
+                # Without the present setting the ±1℃ step cannot be checked; only a switch to cool/heat
+                # may carry an absolute setting.
+                target = None
+                result.reasoning += "。現在の設定温度が不明（自動運転など）のため温度は変更しません"
+            elif current is None or not math.isfinite(current) or (
+                    command.mode in ("cool", "heat") and command.mode != current_aircon.operation_mode):
                 # The present setting belongs to the previous mode, so the ±1℃ step does not apply.
                 target = min(max(target, bounds[0]), bounds[1])
                 if target != command.target_temperature:

@@ -5,7 +5,7 @@
 
 作るもの（同名があれば再利用する）:
     VCN aircon-vcn 10.0.0.0/16 / IGW / 既定ルート表に 0.0.0.0/0 / 既定セキュリティリスト
-    （22/tcp、500・4500/udp、ICMP 3-4 だけ受ける）/ 公開サブネット 10.0.0.0/24 /
+    （22/tcp、ICMP 3-4 だけ受ける）/ 公開サブネット 10.0.0.0/24 /
     VM aircon（A1.Flex 2 OCPU・12GB。容量不足ならリトライの後 E2.1.Micro）/ 予約済み公開 IP
 結果は deploy/secrets/oci_state.json（git の管理外）に書く。
 """
@@ -68,21 +68,15 @@ def ensure_network(vn, comp):
 
     M = oci.core.models
 
-    def udp(port):
-        return M.IngressSecurityRule(protocol="17", source="0.0.0.0/0",
-                                     udp_options=M.UdpOptions(destination_port_range=M.PortRange(min=port, max=port)))
-
     ingress = [
         M.IngressSecurityRule(protocol="6", source="0.0.0.0/0",
                               tcp_options=M.TcpOptions(destination_port_range=M.PortRange(min=22, max=22))),
-        udp(500),
-        udp(4500),
         M.IngressSecurityRule(protocol="1", source="0.0.0.0/0", icmp_options=M.IcmpOptions(type=3, code=4)),
     ]
     egress = [M.EgressSecurityRule(protocol="all", destination="0.0.0.0/0")]
     vn.update_security_list(vcn.default_security_list_id, M.UpdateSecurityListDetails(
         ingress_security_rules=ingress, egress_security_rules=egress))
-    log("セキュリティリスト: 22/tcp, 500/udp, 4500/udp, ICMP 3-4 のみ許可")
+    log("セキュリティリスト: 22/tcp, ICMP 3-4 のみ許可")
 
     subnet = first(pager(vn.list_subnets, comp, vcn_id=vcn.id).data, display_name=f"{NAME}-public",
                    lifecycle_state="AVAILABLE")

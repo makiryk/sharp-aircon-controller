@@ -22,6 +22,21 @@ class ClimateAggregator:
         self.switchbot_client = switchbot_client
         self._cache = {}
         self._humidity_estimate_warned = set()
+        self.on_read = None
+
+    def _ip(self, device, default):
+        from src.adapters.homeassistant.client import HomeAssistantClient
+        if isinstance(self.echonet_client, HomeAssistantClient):
+            return device.ip_address
+        return device.ip_address or default
+
+    def invalidate(self, key, ip):
+        from src.adapters.homeassistant.client import HomeAssistantClient
+        ha = isinstance(self.echonet_client, HomeAssistantClient)
+        for d in self.layout.devices:
+            if d.id == key or (d.type == "sharp_air_purifier" and (not ha or d.ip_address is not None)
+                               and self._ip(d, settings.sharp_air_purifier_ip) == ip):
+                self._cache.pop(d.id, None)
 
     @staticmethod
     def _timestamp(value, now):
@@ -34,21 +49,21 @@ class ClimateAggregator:
         return value
 
     async def _collect(self, device):
-        now = datetime.now(timezone.utc)
         try:
             if device.type == "sharp_aircon":
                 value = await asyncio.to_thread(self.echonet_client.get_aircon_state,
-                    device.ip_address or settings.sharp_aircon_ip)
+                    self._ip(device, settings.sharp_aircon_ip))
                 temp, humidity = value.internal_temperature, None
             elif device.type == "sharp_air_purifier":
                 value = await asyncio.to_thread(self.echonet_client.get_air_purifier_state,
-                    device.ip_address or settings.sharp_air_purifier_ip)
+                    self._ip(device, settings.sharp_air_purifier_ip))
                 temp, humidity = value.temperature, value.humidity
             elif device.type == "switchbot_meter":
                 value = await asyncio.to_thread(self.switchbot_client.get_meter_status, device.device_id or device.id)
                 temp, humidity = value["temperature"], value["humidity"]
             else:
                 return None
+            now = datetime.now(timezone.utc)
             timestamp = self._timestamp(value.get("timestamp") if isinstance(value, dict) else getattr(value, "timestamp", None), now)
             if now - timestamp >= self.MAX_AGE or timestamp > now + timedelta(seconds=60):
                 raise ValueError("Stale or future measurement")
@@ -61,7 +76,8 @@ class ClimateAggregator:
             self._cache[device.id] = result
             return result
         except Exception as exc:
-            logger.warning("Sensor %s unavailable: %s", device.id, exc)
+            now = datetime.now(timezone.utc)
+            logger.warning("センサー %s を取得できません: %s", device.id, exc)
             cached = self._cache.get(device.id)
             if cached and now - cached[4] < self.MAX_AGE:
                 value = cached[1]
@@ -100,6 +116,9 @@ class ClimateAggregator:
                     name=d.name,
                     stale=True,
                 ))
+        if self.on_read:
+            purifiers = {r[0].id: r[1] for r in readings if r[0].type == "sharp_air_purifier"}
+            self.on_read(aircons, purifiers=purifiers)
         return readings, aircons
 
     async def collect_snapshot(self) -> ClimateSpatialSnapshot:

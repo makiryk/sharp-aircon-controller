@@ -3,6 +3,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from src.core.write_result import WriteResult
 
 from src.adapters.echonet.client import EchonetClient
 from src.adapters.switchbot.client import SwitchBotClient
@@ -68,7 +69,7 @@ def two_unit_controller():
     b.aircon = replace(b.aircon, device_id="ac_b", ip_address="10.9.0.4")
     a.aircons = b.aircons = [a.aircon, b.aircon]
     client = Mock(spec=EchonetClient)
-    client.set_aircon_state.return_value = True
+    client.set_aircon_state = Mock(wraps=EchonetClient(mock_mode=True).set_aircon_state)
     agg = AsyncMock(collect_snapshots=AsyncMock(return_value=[a, b]), collect_snapshot=AsyncMock(return_value=a))
     agg.layout = layout()
     ctl = AutoAirconController(agg, GeminiDecisionEngine(mock_mode=True), SafetyGuard(), client)
@@ -90,7 +91,8 @@ async def test_each_unit_written_with_its_own_interval():
 
 async def test_one_failing_unit_does_not_block_the_other():
     ctl = two_unit_controller()
-    ctl.echonet_client.set_aircon_state.side_effect = lambda ip, **_: ip != "10.9.0.3"
+    ctl.echonet_client.set_aircon_state.side_effect = lambda ip, **_: (
+        WriteResult(applied=["temp"]) if ip != "10.9.0.3" else WriteResult(failed=["temp"]))
     with pytest.raises(RuntimeError):
         await ctl.run_all()
     assert set(ctl.last_change_times) == {"ac_b"}
@@ -138,7 +140,7 @@ async def test_cached_state_is_never_used_for_writes():
 
 async def test_shared_purifier_change_does_not_block_the_other_aircon():
     ctl = two_unit_controller()
-    ctl.echonet_client.set_air_purifier_state.return_value = True
+    ctl.echonet_client.set_air_purifier_state.return_value = WriteResult(applied=["volume"])
     ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=[decision(air_purifier_airflow="med"),
                                                             decision(air_volume="low", air_purifier_airflow="high")])
     results = await ctl.run_all()
@@ -151,7 +153,7 @@ async def test_shared_purifier_change_does_not_block_the_other_aircon():
 
 async def test_aircon_interval_does_not_block_the_purifier():
     ctl = two_unit_controller()
-    ctl.echonet_client.set_air_purifier_state.return_value = True
+    ctl.echonet_client.set_air_purifier_state.return_value = WriteResult(applied=["volume"])
     ctl.record_change("ac_a")  # ac_a was just changed, the purifier was not
     ctl.ai_engine.evaluate_climate = AsyncMock(side_effect=[decision(air_volume="low", air_purifier_airflow="med"),
                                                             decision()])
@@ -165,7 +167,7 @@ async def test_aircon_interval_does_not_block_the_purifier():
 
 async def test_deadband_baseline_only_moves_on_successful_writes():
     ctl = two_unit_controller()
-    ctl.echonet_client.set_aircon_state.return_value = False
+    ctl.echonet_client.set_aircon_state.return_value = WriteResult(failed=["power"])
     with pytest.raises(RuntimeError):
         await ctl.run_all()
     assert ctl._last_control_snapshots == {}

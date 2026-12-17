@@ -8,6 +8,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
 class Settings(BaseModel):
+    device_backend: str = os.getenv("DEVICE_BACKEND", "echonet")
+    ha_url: str = os.getenv("HA_URL", "")
+    ha_token: str = os.getenv("HA_TOKEN", "")
+    web_summary_host: str = os.getenv("WEB_SUMMARY_HOST", "127.0.0.1")
+    web_summary_port: int = int(os.getenv("WEB_SUMMARY_PORT", "8001"))
+    mock_mode: bool = os.getenv("MOCK_MODE", "").lower() in ("1", "true", "yes", "on")
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     # 無料枠: flash-lite は 1 日 500 回（Flash は 20 回）。エアコン2台×10分間隔で約 288 回/日。
     # gemini-2.5-* は新規ユーザーには 404。上限（429）時はルールベース推論に切り替わる。

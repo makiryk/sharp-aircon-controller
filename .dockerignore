@@ -1,0 +1,10 @@
+# 本番の設定とデータ・秘密をイメージとビルドの転送に入れない（data は起動のときにマウントする）
+.env
+.env.*
+.git
+.venv
+.claude
+deploy
+tests
+data/*
+!data/layout.example.json

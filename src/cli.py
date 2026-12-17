@@ -16,7 +16,7 @@ if str(project_root) not in sys.path:
 from dataclasses import asdict
 from src.config import settings
 from src.domain.layout import FloorMapLayout
-from src.adapters.echonet.client import EchonetClient
+from src.core.interface_service import device_client
 from src.adapters.switchbot.client import SwitchBotClient
 from src.core.aggregator import ClimateAggregator
 from src.core.ai_engine import GeminiDecisionEngine
@@ -26,6 +26,7 @@ from src.core.scheduler import AutoAirconController
 
 
 def build_controller(mock_mode=False, layout_path=None):
+    mock_mode = mock_mode or settings.mock_mode
     path = layout_path or settings.layout_file_path
     if mock_mode and not path.exists():
         path = settings.layout_example_path
@@ -34,7 +35,7 @@ def build_controller(mock_mode=False, layout_path=None):
     if not mock_mode and any(d.type == "switchbot_meter" for d in layout.devices):
         if not (settings.switchbot_token and settings.switchbot_secret):
             raise ValueError("SwitchBot認証情報が必要です。デモ実行には--mockを指定してください")
-    echonet = EchonetClient(mock_mode=mock_mode)
+    echonet = device_client(layout, mock_mode)
     aggregator = ClimateAggregator(layout, echonet, SwitchBotClient(mock_mode=mock_mode))
     log_review_setup(mock_mode)
     return AutoAirconController(aggregator, GeminiDecisionEngine(mock_mode=mock_mode), SafetyGuard(), echonet,
@@ -50,16 +51,22 @@ async def run(args):
         from src.core.interface_service import InterfaceService
         from src.domain.aircon import AirconControlCommand
         result = await InterfaceService(controller).control(AirconControlCommand(
-            plasmacluster=args.plasmacluster, purifier_humidification=args.humidification,
+            power=args.power, mode=args.mode, target_temperature=args.temp, air_volume=args.volume,
+            air_purifier_airflow=args.purifier_volume, plasmacluster=args.plasmacluster, purifier_humidification=args.humidification,
             purifier_mode=args.purifier_mode), args.device_id)
         print(json.dumps(result, default=lambda o: o.model_dump(), ensure_ascii=False, indent=2))
+        if result.get("problem"):
+            raise SystemExit(1)
     elif args.command == "daemon":
         await controller.start_loop(args.interval)
     else:
         results = await controller.run_all(force=getattr(args, "force", False), dry_run=args.command == "eval",
             user_feedback={"feeling": {"breeze": "breeze_annoying", "quiet": "too_loud"}.get(getattr(args, "feeling", None), getattr(args, "feeling", None)), "comment": getattr(args, "comment", None), "room": getattr(args, "room", None)})
         print(json.dumps([{"device_id": s.aircon.device_id, "name": s.aircon.name, "zone": s.zone,
-                           **d.model_dump()} for s, d in results], ensure_ascii=False, indent=2))
+                           **d.model_dump(), "result": report, "executed": report["written"] is True}
+                          for (s, d), report in zip(results, results.reports, strict=True)], ensure_ascii=False, indent=2))
+        if any(report["problem"] for report in results.reports):
+            raise SystemExit(1)
 
 
 def main(argv=None):
@@ -73,7 +80,12 @@ def main(argv=None):
     tune.add_argument("--feeling", choices=["hot", "cold", "humid", "breeze", "quiet"])
     tune.add_argument("--comment")
     tune.add_argument("--room", "--zone", help="対象の部屋・機器名・機器ID")
-    control = sub.add_parser("control", help="プラズマクラスター・加湿・空気清浄機モードを操作")
+    control = sub.add_parser("control", help="エアコン・空気清浄機を操作")
+    control.add_argument("--power", choices=["on", "off"])
+    control.add_argument("--mode", help="HA で停止中は --power on も指定")
+    control.add_argument("--temp", type=int)
+    control.add_argument("--volume")
+    control.add_argument("--purifier-volume")
     control.add_argument("--device-id")
     control.add_argument("--plasmacluster", choices=["on", "off"])
     control.add_argument("--humidification", choices=["on", "off"])
