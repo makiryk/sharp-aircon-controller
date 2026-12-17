@@ -4,6 +4,7 @@
 スキル ID の一致、時刻のずれ 150 秒以内、証明書の URL・期限・名前・信頼の連鎖、本文の署名（Signature-256）。
 一つでも欠ければ拒む。ALEXA_SKILL_ID が未設定のときも拒む（確かめられないまま通さない）。
 """
+import asyncio
 import base64
 import binascii
 import hmac
@@ -30,7 +31,13 @@ CERT_NAME = "echo-api.amazon.com"
 TOLERANCE_SECONDS = 150
 MAX_BODY_BYTES = 64 * 1024
 MAX_CERT_BYTES = 64 * 1024
+MAX_URL_LENGTH = 300
 MAX_CACHED_CERTS = 8
+CERT_CACHE_SECONDS = 3600
+FETCH_SECONDS = 4
+MAX_WAITING = 8
+MAX_FAILED = 64
+FAILED_SECONDS = 60
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?(Z|[+-]\d\d:\d\d)")
 
 
@@ -40,6 +47,8 @@ class AlexaVerificationError(Exception):
 
 def cert_url(value: str) -> str:
     """証明書の URL を確かめ、取得に使う正規化した URL を返す（Amazon の S3 の決まった場所以外には取りに行かない）。"""
+    if len(value) > MAX_URL_LENGTH:
+        raise AlexaVerificationError("証明書の URL が不正です")
     try:
         parts = urlsplit(value)
         port = parts.port
@@ -86,7 +95,9 @@ class AlexaVerifier:
         self.skill_id = skill_id.strip()
         self._fetch, self._roots, self._now = fetch, roots, now
         self._store: Optional[Store] = None
-        self._certs: dict[str, list[x509.Certificate]] = {}
+        self._certs: dict[str, tuple[datetime, list[x509.Certificate]]] = {}
+        self._failed: dict[str, datetime] = {}
+        self._lock, self._waiting = asyncio.Lock(), 0
 
     async def verify(self, headers: Mapping[str, str], body: bytes) -> dict:
         """確かめた本文を返す。通らなければ AlexaVerificationError。通信の要らない確認を先にする。"""
@@ -143,24 +154,70 @@ class AlexaVerifier:
             raise AlexaVerificationError("時刻がずれています")
 
     async def _leaf(self, url: str) -> x509.Certificate:
-        chain = self._certs.get(url)
-        if chain is None:
+        saved = self._certs.get(url)
+        if saved and self._age(saved[0]) < CERT_CACHE_SECONDS:
             try:
-                chain = x509.load_pem_x509_certificates(await self._fetch(url))
-            except (httpx.HTTPError, ValueError):
-                raise AlexaVerificationError("証明書を取得できません") from None
-        # 期限切れを見逃さないよう、控えを使うときも毎回確かめる
+                return self._trusted(saved[1])  # 期限切れを見逃さないよう、控えを使うときも毎回確かめる
+            except AlexaVerificationError:
+                pass  # 期限が切れた控えは取り直す
+        # 署名を確かめる前に外へ取りに行くので、取得は1つずつにし、待つ数と失敗した URL の取り直しを抑える
+        if self._waiting >= MAX_WAITING:
+            raise AlexaVerificationError("証明書の取得が混み合っています")
+        self._waiting += 1
+        try:
+            async with self._lock:
+                latest = self._certs.get(url)
+                if latest is not None and latest is not saved:  # 待っている間に、ほかの要求が取ってきた
+                    return self._trusted(latest[1])
+                failed = self._failed.get(url)
+                if failed and self._age(failed) < FAILED_SECONDS:
+                    raise AlexaVerificationError("証明書を取得できません（少し前に失敗）")
+                self._certs.pop(url, None)
+                try:
+                    chain = await self._load(url)
+                    leaf = self._trusted(chain)
+                except AlexaVerificationError:
+                    self._remember(self._failed, url, self._now(), MAX_FAILED)
+                    raise
+                self._failed.pop(url, None)
+                self._remember(self._certs, url, (self._now(), chain), MAX_CACHED_CERTS)
+                return leaf
+        finally:
+            self._waiting -= 1
+
+    def _age(self, since: datetime) -> float:
+        return abs((self._now() - since).total_seconds())
+
+    @staticmethod
+    def _remember(store: dict, key: str, value, limit: int) -> None:
+        store.pop(key, None)
+        while len(store) >= limit:
+            store.pop(next(iter(store)))
+        store[key] = value
+
+    async def _load(self, url: str) -> list[x509.Certificate]:
+        try:
+            return x509.load_pem_x509_certificates(await asyncio.wait_for(self._fetch(url), FETCH_SECONDS))
+        except (httpx.HTTPError, httpx.InvalidURL, asyncio.TimeoutError, OSError, ValueError):
+            raise AlexaVerificationError("証明書を取得できません") from None
+
+    def _trusted(self, chain: list[x509.Certificate]) -> x509.Certificate:
+        """信頼の連鎖・期限・名前を確かめ、署名に使う証明書を返す。"""
         if self._store is None:
-            self._store = Store(self._roots if self._roots is not None else _roots())
+            try:
+                self._store = Store(self._roots if self._roots is not None else _roots())
+            except (OSError, ValueError) as exc:
+                raise AlexaVerificationError(f"信頼する認証局の一覧を読めません（{type(exc).__name__}）") from None
+        leaf = chain[0]
         try:
             policy = PolicyBuilder().store(self._store).time(self._now())
-            policy.build_server_verifier(x509.DNSName(CERT_NAME)).verify(chain[0], chain[1:])
-        except (VerificationError, ValueError):
-            self._certs.pop(url, None)
+            policy.build_server_verifier(x509.DNSName(CERT_NAME)).verify(leaf, chain[1:])
+            names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+        except (VerificationError, ValueError, x509.ExtensionNotFound):
             raise AlexaVerificationError("証明書を信頼できません") from None
-        if not isinstance(chain[0].public_key(), rsa.RSAPublicKey):
+        # 上の確認は *.amazon.com のような証明書も通すので、名前そのものが入っていることも確かめる
+        if CERT_NAME not in names:
+            raise AlexaVerificationError("証明書を信頼できません（名前が違います）")
+        if not isinstance(leaf.public_key(), rsa.RSAPublicKey):
             raise AlexaVerificationError("証明書の鍵の種類が違います")
-        if url not in self._certs and len(self._certs) >= MAX_CACHED_CERTS:
-            self._certs.pop(next(iter(self._certs)))
-        self._certs[url] = chain
-        return chain[0]
+        return leaf

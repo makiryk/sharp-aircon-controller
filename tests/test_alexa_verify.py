@@ -1,9 +1,11 @@
 """Alexa の受け口の送り主の確認。自作の認証局で署名し、正しい要求だけが通ることを確かめる（通信はしない）。"""
+import asyncio
 import base64
 import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -156,6 +158,63 @@ async def test_cached_certificate_stops_working_when_it_expires(ca, leaf):
         await v.verify(*signed(leaf[0], envelope(timestamp="2027-01-17T03:00:00Z")))
 
 
+async def test_wildcard_certificate_is_not_enough(ca):
+    key, pem = make_leaf(ca, name="*.amazon.com")
+    with pytest.raises(AlexaVerificationError, match="名前"):
+        await verifier(ca, pem).verify(*signed(key, envelope()))
+
+
+async def test_concurrent_requests_share_one_fetch_and_the_queue_is_bounded(ca, leaf):
+    gate, calls = asyncio.Event(), []
+
+    async def slow(url):
+        calls.append(url)
+        await gate.wait()
+        return leaf[1]
+    v = AlexaVerifier(SKILL, fetch=slow, roots=[ca[1]], now=lambda: NOW)
+    tasks = [asyncio.create_task(v.verify(*signed(leaf[0], envelope()))) for _ in range(alexa_verify.MAX_WAITING)]
+    await asyncio.sleep(0.01)
+    with pytest.raises(AlexaVerificationError, match="混み合"):
+        await v.verify(*signed(leaf[0], envelope()))
+    gate.set()
+    await asyncio.gather(*tasks)
+    assert calls == [URL] and v._waiting == 0
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError("x"), httpx.InvalidURL("x"), OSError("x"), asyncio.TimeoutError()])
+async def test_failed_fetch_is_retried_only_after_a_while(ca, leaf, error):
+    clock = [NOW]
+    fetch = AsyncMock(side_effect=error)
+    v = AlexaVerifier(SKILL, fetch=fetch, roots=[ca[1]], now=lambda: clock[0])
+    for _ in range(3):
+        with pytest.raises(AlexaVerificationError, match="取得"):
+            await v.verify(*signed(leaf[0], envelope()))
+    assert fetch.await_count == 1
+    fetch.side_effect, fetch.return_value = None, leaf[1]
+    clock[0] = NOW + timedelta(seconds=61)
+    await v.verify(*signed(leaf[0], envelope()))
+
+
+async def test_replaced_certificate_is_picked_up(ca, leaf):
+    clock, new = [NOW], make_leaf(ca)
+    fetch = AsyncMock(side_effect=[leaf[1], new[1]])
+    v = AlexaVerifier(SKILL, fetch=fetch, roots=[ca[1]], now=lambda: clock[0])
+    await v.verify(*signed(leaf[0], envelope()))
+    clock[0] = NOW + timedelta(hours=1)
+    await v.verify(*signed(new[0], envelope(timestamp="2026-12-17T04:00:00Z")))
+
+
+async def test_unusable_root_store_rejects(ca, leaf, tmp_path, monkeypatch):
+    monkeypatch.setattr(alexa_verify.certifi, "where", lambda: str(tmp_path / "missing.pem"))
+    v = AlexaVerifier(SKILL, fetch=AsyncMock(return_value=leaf[1]), now=lambda: NOW)
+    with pytest.raises(AlexaVerificationError, match="認証局"):
+        await v.verify(*signed(leaf[0], envelope()))
+    (tmp_path / "missing.pem").write_bytes(b"")
+    v._failed.clear()
+    with pytest.raises(AlexaVerificationError, match="認証局"):
+        await v.verify(*signed(leaf[0], envelope()))
+
+
 def test_default_roots_skip_unreadable_certificates(tmp_path, monkeypatch, ca):
     assert len(alexa_verify._roots()) > 50
     good = ca[1].public_bytes(serialization.Encoding.PEM)
@@ -178,7 +237,8 @@ def test_accepted_urls_are_normalized(url):
     "https://s3.amazonaws.com:563/echo.api/c.pem", "https://s3.amazonaws.com:x/echo.api/c.pem",
     "https://s3.amazonaws.com/echo.api/../other/c.pem", "https://s3.amazonaws.com/echo.api/%2e%2e/other/c.pem",
     "https://s3.amazonaws.com@evil.example/echo.api/c.pem", "https://u:p@s3.amazonaws.com/echo.api/c.pem",
-    "https://s3.amazonaws.com.evil.example/echo.api/c.pem", "https://s3.amazonaws.com/echo.api/c.pem?x=1", "", "//"])
+    "https://s3.amazonaws.com.evil.example/echo.api/c.pem", "https://s3.amazonaws.com/echo.api/c.pem?x=1", "", "//",
+    "https://s3.amazonaws.com/echo.api/" + "a" * 70000])
 def test_rejected_urls(url):
     with pytest.raises(AlexaVerificationError, match="URL"):
         cert_url(url)
@@ -200,4 +260,7 @@ def test_endpoint_rejects_unsigned_and_accepts_signed(tmp_path, monkeypatch, ca,
         app.state.alexa_verifier = verifier(ca, leaf[1])
         headers, body = signed(leaf[0], envelope())
         response = client.post("/api/alexa/skill", content=body, headers=headers)
+        odd = envelope(type="IntentRequest", intent={"name": "HumidifierIntent", "slots": {"action": {"value": ["on"]}}})
+        headers2, body2 = signed(leaf[0], odd)
+        assert "つけて、または" in client.post("/api/alexa/skill", content=body2, headers=headers2).text
         assert response.status_code == 200 and "空間コンフォート" in response.json()["response"]["outputSpeech"]["text"]

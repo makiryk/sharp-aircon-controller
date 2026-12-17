@@ -182,7 +182,8 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
         slots = intent.get("slots") or {}
         def slot(key):
             value = slots.get(key, {}) if isinstance(slots, dict) else {}
-            return value.get("value") if isinstance(value, dict) else None
+            value = value.get("value") if isinstance(value, dict) else None
+            return value if isinstance(value, str) else None
         try:
             if name == "ComfortFeedbackIntent":
                 feelings = {"寒い": "cold", "暑い": "hot", "蒸し暑い": "humid", "じめじめする": "humid",
