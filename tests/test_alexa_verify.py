@@ -149,13 +149,50 @@ async def test_untrusted_wrong_name_and_expired_certificates(ca, leaf):
         await verifier(ca, b"garbage").verify(*signed(leaf[0], envelope()))
 
 
-async def test_cached_certificate_stops_working_when_it_expires(ca, leaf):
+async def test_cached_certificate_stops_working_when_it_expires(ca):
+    key, pem = make_leaf(ca, end=NOW + timedelta(minutes=5))
     clock = [NOW]
-    v = AlexaVerifier(SKILL, fetch=AsyncMock(return_value=leaf[1]), roots=[ca[1]], now=lambda: clock[0])
-    await v.verify(*signed(leaf[0], envelope()))
-    clock[0] = NOW + timedelta(days=31)
+    v = AlexaVerifier(SKILL, fetch=AsyncMock(return_value=pem), roots=[ca[1]], now=lambda: clock[0])
+    await v.verify(*signed(key, envelope()))
+    clock[0] = NOW + timedelta(minutes=6)  # 控えの期限（1時間）より前に、証明書だけが切れる
     with pytest.raises(AlexaVerificationError, match="信頼"):
-        await v.verify(*signed(leaf[0], envelope(timestamp="2027-01-17T03:00:00Z")))
+        await v.verify(*signed(key, envelope(timestamp="2026-12-17T03:06:00Z")))
+
+
+async def test_waiting_for_other_fetches_has_a_time_limit(ca, leaf, monkeypatch):
+    monkeypatch.setattr(alexa_verify, "FETCH_SECONDS", 0.2)
+    monkeypatch.setattr(alexa_verify, "WAIT_SECONDS", 0.3)
+
+    async def hang(url):
+        await asyncio.sleep(60)
+    v = AlexaVerifier(SKILL, fetch=hang, roots=[ca[1]], now=lambda: NOW)
+    urls = [URL.replace("99", str(n)) for n in range(6)]
+    start = asyncio.get_running_loop().time()
+    results = await asyncio.gather(*(v.verify(*signed(leaf[0], envelope(), url=u)) for u in urls), return_exceptions=True)
+    assert asyncio.get_running_loop().time() - start < 1
+    assert all(isinstance(r, AlexaVerificationError) for r in results)
+    assert v._waiting == 0 and not v._lock.locked()
+
+
+async def test_known_bad_url_does_not_take_a_place_in_the_queue(ca, leaf):
+    gate, bad = asyncio.Event(), URL.replace("99", "1")
+
+    async def fetch(url):
+        if url == bad:
+            raise OSError("x")
+        await gate.wait()
+        return leaf[1]
+    v = AlexaVerifier(SKILL, fetch=fetch, roots=[ca[1]], now=lambda: NOW)
+    with pytest.raises(AlexaVerificationError):
+        await v.verify(*signed(leaf[0], envelope(), url=bad))
+    good = asyncio.create_task(v.verify(*signed(leaf[0], envelope())))
+    await asyncio.sleep(0.01)
+    for _ in range(20):
+        with pytest.raises(AlexaVerificationError, match="少し前"):
+            await v.verify(*signed(leaf[0], envelope(), url=bad))
+    assert v._waiting == 1
+    gate.set()
+    await good
 
 
 async def test_wildcard_certificate_is_not_enough(ca):

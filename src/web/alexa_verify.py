@@ -34,7 +34,8 @@ MAX_CERT_BYTES = 64 * 1024
 MAX_URL_LENGTH = 300
 MAX_CACHED_CERTS = 8
 CERT_CACHE_SECONDS = 3600
-FETCH_SECONDS = 4
+FETCH_SECONDS = 3
+WAIT_SECONDS = 5  # 順番待ちと取得を合わせた上限（Alexa は約 8 秒で打ち切る）
 MAX_WAITING = 8
 MAX_FAILED = 64
 FAILED_SECONDS = 60
@@ -118,7 +119,7 @@ class AlexaVerifier:
         if not isinstance(data, dict):
             raise AlexaVerificationError("本文の形が不正です")
         self._check_skill_id(data)
-        self._check_timestamp(data)
+        self._check_timestamp(data)  # 受け取った時点で比べる（このあとの取得は WAIT_SECONDS まで）
         leaf = await self._leaf(url)
         try:
             leaf.public_key().verify(signature_bytes, body, padding.PKCS1v15(), hashes.SHA256())
@@ -160,30 +161,39 @@ class AlexaVerifier:
                 return self._trusted(saved[1])  # 期限切れを見逃さないよう、控えを使うときも毎回確かめる
             except AlexaVerificationError:
                 pass  # 期限が切れた控えは取り直す
-        # 署名を確かめる前に外へ取りに行くので、取得は1つずつにし、待つ数と失敗した URL の取り直しを抑える
+        # 署名を確かめる前に外へ取りに行くので、取得は1つずつにし、待つ数・時間と、失敗した URL の取り直しを抑える
+        self._reject_if_failed(url)
         if self._waiting >= MAX_WAITING:
             raise AlexaVerificationError("証明書の取得が混み合っています")
         self._waiting += 1
         try:
-            async with self._lock:
-                latest = self._certs.get(url)
-                if latest is not None and latest is not saved:  # 待っている間に、ほかの要求が取ってきた
-                    return self._trusted(latest[1])
-                failed = self._failed.get(url)
-                if failed and self._age(failed) < FAILED_SECONDS:
-                    raise AlexaVerificationError("証明書を取得できません（少し前に失敗）")
-                self._certs.pop(url, None)
-                try:
-                    chain = await self._load(url)
-                    leaf = self._trusted(chain)
-                except AlexaVerificationError:
-                    self._remember(self._failed, url, self._now(), MAX_FAILED)
-                    raise
-                self._failed.pop(url, None)
-                self._remember(self._certs, url, (self._now(), chain), MAX_CACHED_CERTS)
-                return leaf
+            return await asyncio.wait_for(self._refresh(url, saved), WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            raise AlexaVerificationError("証明書の取得が時間内に終わりません") from None
         finally:
             self._waiting -= 1
+
+    async def _refresh(self, url: str, saved: Optional[tuple]) -> x509.Certificate:
+        async with self._lock:
+            latest = self._certs.get(url)
+            if latest is not None and latest is not saved:  # 待っている間に、ほかの要求が取ってきた
+                return self._trusted(latest[1])
+            self._reject_if_failed(url)
+            self._certs.pop(url, None)
+            try:
+                chain = await self._load(url)
+                leaf = self._trusted(chain)
+            except AlexaVerificationError:
+                self._remember(self._failed, url, self._now(), MAX_FAILED)
+                raise
+            self._failed.pop(url, None)
+            self._remember(self._certs, url, (self._now(), chain), MAX_CACHED_CERTS)
+            return leaf
+
+    def _reject_if_failed(self, url: str) -> None:
+        failed = self._failed.get(url)
+        if failed and self._age(failed) < FAILED_SECONDS:
+            raise AlexaVerificationError("証明書を取得できません（少し前に失敗）")
 
     def _age(self, since: datetime) -> float:
         return abs((self._now() - since).total_seconds())
