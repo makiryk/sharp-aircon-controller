@@ -52,7 +52,7 @@ VM は自宅 LAN（192.168.0.0/16）に届かないので、エアコンと空�
 - このため、VM が乗っ取られたときと、トークンが漏れたときの範囲は「HA で操作できる家の機器」。IPsec の案（LAN 全体に届く）より狭い。4章の ACL で、VM から届く先は HA の 80 番だけにする。
 
 ### 2.2 気づき方
-- VM の操作は HA の状態の変化として残り、その変化の `context.user_id` は `<AIRCON_VM_USER>` になる見込み【未検証の仮説】。ログブックへの表示のされ方は工程 14 で確かめる。
+- VM の操作は HA の状態の変化として残り、その変化の `context.user_id` は `<AIRCON_VM_USER>` になる。ログブックにも、呼ばれたサービス（`switch.turn_on` など）とともに残る（2026-12-17 に実機で確認）。
 - VM の判断の記録（`data/decisions.jsonl`）と突き合わせれば、VM が出していない操作が `<AIRCON_VM_USER>` の名前で起きたことに気づける。ただし VM が乗っ取られれば、VM の中の記録も信用できない。自動の照合は作らない（範囲外）。
 
 ## 3. HA アダプターと、それに合わせる変更
@@ -268,7 +268,8 @@ ECHONET Lite では停止中も最後のモード（B0）が読めた。冬の�
 
 - recorder から除外するのは上の3つ（判断2つと `generated_at`）。判断の文は VM の `decisions.jsonl` に全部残る（ha-pi-mcp 設計 5.3 の除外に、この entity_id を足す）。
 - SD への書き込みが増えるのは、主に記録する binary_sensor 2つの変化と、VM の操作でエアコン・空清の状態が変わったときの記録（今の手動の操作と同じ種類のもの）。VM や回線が止まっている間は、`rest` の取得の失敗がログに出る。どれだけ増えるかは工程 13 で、ha-pi-mcp の書き込みの指標（設計 5.7）で1週間比べる。
-- VM が止まると、5つとも `unavailable` になる。ha-pi-mcp の監視（設計 7.1）に「`binary_sensor.space_comfort_problem` が on か `unavailable` のまま 30 分」の通知を足すかは G2' で決める。
+- VM が止まると、5つとも `unavailable` になる。ha-pi-mcp の監視（設計 7.1）に「`binary_sensor.space_comfort_problem` が on か `unavailable` のまま 30 分」の通知を足した（2026-12-17 ユーザーの決定。`binary_sensor.space_comfort_alert`。日中だけ送る）。
+- つながりが戻っても、`space_comfort_problem` は次の自動制御の周期まで on のまま残る（要約は最後の周期の読み取りを出すため。周期は 30〜60 分）。
 
 ### 5.4 Claude から読む
 - 5つのエンティティと、エアコン2台の climate、空気清浄機の fan を、ha-pi-mcp の MCP の読み取り用のコネクタに公開する（ha-pi-mcp 設計 4.2 の案A。セットアップ手順 14.9 で公開する機器を決めるときに一緒に決める）。
@@ -304,12 +305,14 @@ ECHONET Lite では停止中も最後のモード（B0）が読めた。冬の�
 | 設計 3.6 | tailnet の ACL（4章）。HA に `tag:home-assistant` を付けること。HA の Tailscale アプリで tailnet への外向きの通信を使う（RESTful センサー）こと |
 | 設計 4.5 | VM のトークンの失効の手順（トークンを消す、ユーザーを無効にする） |
 | 設計 5.3 | 5.3 の3つのエンティティを recorder から除外 |
-| 設計 7.1 | 5.3 の監視の通知（G2' で足すと決めたとき） |
+| 設計 7.1 | 5.3 の監視の通知 |
 | 設計 12 章（家の機器） | 空間コンフォートの VM が climate・fan・switch を操作すること。同じ機器を HA の自動化でも動かすときは、どちらが主かを決める。エアコン・空清のエンティティの名前を変えるときは、空間コンフォートのレイアウトも同時に直すこと |
 | `config/` | 5.3 の `rest` の設定 |
 | セットアップ手順 14.9 | 公開するエンティティに 5.4 の分を足す |
 
-## 9. 確かめていないこと（受け入れの条件に入れる）
+## 9. 確かめること（受け入れの条件）と結果
+工程 14 と 13 の結果は、表の後の 9.1 に書く。
+
 | 工程 | 項目 | 合格の条件 |
 |---|---|---|
 | 11 | HA の Tailscale アプリ（既定の `userspace_networking: false`）で、HA の Core から VM の 100.x:8001 に届く。ha-pi-mcp でこの設定を変えていない | RESTful センサーに値が入る。届かなければ、要約を VM から HA に送る向きに変える（管理者の権限が要るので設計をやり直す） |
@@ -330,3 +333,21 @@ ECHONET Lite では停止中も最後のモード（B0）が読めた。冬の�
 | 14 | VM の操作が HA にどう記録されるか（`context.user_id`、ログブック） | 2.2 の見込みを確かめ、違えば 2.2 を直す |
 | 14 | 要約の待受は動いていて周期だけが止まった状態 | `space_comfort_problem` が on になる |
 | 13 | 通常時と障害の続く時の負荷 | HA の応答の時間、HTTP の回数、DB・ログ・SD の書き込みの量を記録し、ha-pi-mcp の指標に収まる |
+
+### 9.1 工程 14・13 の結果（2026-12-17）
+「自動試験」は `tests/` の試験で条件を満たすことを確かめ、実機では起こしていないもの。
+
+| 項目 | 結果 |
+|---|---|
+| 機器だけを切る | 実機は未実施。読めない機器が stale になり操作しないことは自動試験で確認（`test_unavailable_goes_stale`） |
+| 停止中からの起動の条件 | 自動試験で確認（`test_winter`、`tests/test_season.py` の暖かい部屋の試験） |
+| 自動制御の途中の失敗・中断 | 自動試験で確認（`test_partial`、`test_manual_times`、`test_stop_restart_between_posts`、`test_interrupted_without_review`） |
+| 手動の操作の部分成功・不一致 | 自動試験で確認（`test_web_response`、`test_retry_and_interrupt`、`test_manual_stop`）。寝室のプラズマクラスターの切り替えと戻しは実機で確認 |
+| 補助・必須のエンティティの障害 | 自動試験で確認（`test_freshness`、`test_missing_entities`、`test_manual_stop`） |
+| 空清の読み取りの失敗が続く | 自動試験で確認（`test_unavailable_goes_stale`） |
+| HA の state への反映の遅れ | 実機で約 2 秒（プラズマクラスターの切り替え） |
+| HA・VM・Tailscale の停止と復帰 | 実機で確認。HA の再起動の後は自動で復帰した。VM のコンテナと Tailscale の停止では、HA の5つのエンティティが次の取得で `unavailable` になった。Tailscale の停止中の判断は2台とも stale・操作なし、復帰の後の最初の判断も操作なし |
+| VM の操作の記録 | 実機で確認（2.2） |
+| 周期だけが止まった状態 | 要約の `loop_alive` が false になることを自動試験で確認（`test_summary`、`test_summary_loop_alive_uses_newer_of_cycle_and_read_cycle`）。HA 側で on になることは、センサーのテンプレートの式による |
+| 停止の通知（5.3） | 実機で確認。`unavailable` になってから 30 分でスマホに届いた |
+| 負荷 | 未実施。切り替え前の値を残してあり、2026-12-24 以降に1週間分を比べる |
