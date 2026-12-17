@@ -89,6 +89,7 @@ async def test_valid_request_passes_and_certificate_is_fetched_once(ca, leaf):
     ("2026-12-17T02:57:30Z", True), ("2026-12-17T02:57:29Z", False),
     ("2026-12-17T03:02:30Z", True), ("2026-12-17T03:02:31Z", False),
     ("2026-12-17T12:00:00+09:00", True), ("2026-12-17T03:00:00.12Z", True),
+    ("2026-12-16T22:00:00-05:00", True), ("２０２６-12-17T03:00:00Z", False),
     ("2026-12-17T03:00:00", False), ("2026-13-17T03:00:00Z", False), ("", False), (None, False), (1797476400, False)])
 async def test_timestamp(ca, leaf, stamp, ok):
     call = verifier(ca, leaf[1]).verify(*signed(leaf[0], envelope(timestamp=stamp)))
@@ -172,6 +173,65 @@ async def test_waiting_for_other_fetches_has_a_time_limit(ca, leaf, monkeypatch)
     assert asyncio.get_running_loop().time() - start < 1
     assert all(isinstance(r, AlexaVerificationError) for r in results)
     assert v._waiting == 0 and not v._lock.locked()
+
+
+async def test_request_behind_a_hanging_fetch_still_passes(ca, leaf, monkeypatch):
+    monkeypatch.setattr(alexa_verify, "FETCH_SECONDS", 0.05)
+    monkeypatch.setattr(alexa_verify, "WAIT_SECONDS", 5)
+    bad = URL.replace("99", "1")
+
+    async def fetch(url):
+        if url == bad:
+            await asyncio.sleep(60)
+        return leaf[1]
+    v = AlexaVerifier(SKILL, fetch=fetch, roots=[ca[1]], now=lambda: NOW)
+    first, second = await asyncio.gather(v.verify(*signed(leaf[0], envelope(), url=bad)),
+                                         v.verify(*signed(leaf[0], envelope())), return_exceptions=True)
+    assert isinstance(first, AlexaVerificationError) and bad in v._failed
+    assert second["request"]["type"] == "LaunchRequest"
+
+
+async def test_expired_saved_certificate_is_fetched_again(ca, leaf):
+    key, pem = make_leaf(ca, end=NOW + timedelta(minutes=5))
+    clock = [NOW]
+    fetch = AsyncMock(side_effect=[pem, leaf[1]])
+    v = AlexaVerifier(SKILL, fetch=fetch, roots=[ca[1]], now=lambda: clock[0])
+    await v.verify(*signed(key, envelope()))
+    clock[0] = NOW + timedelta(minutes=6)
+    await v.verify(*signed(leaf[0], envelope(timestamp="2026-12-17T03:06:00Z")))
+    assert fetch.await_count == 2
+
+
+@pytest.mark.parametrize("reply, ok", [
+    (httpx.Response(200, content=b"cert"), True), (httpx.Response(404), False),
+    (httpx.Response(302, headers={"location": "https://evil.example/"}), False),
+    (httpx.Response(200, content=b"x" * (alexa_verify.MAX_CERT_BYTES + 1)), False)])
+async def test_fetch_cert(monkeypatch, reply, ok):
+    seen, client = [], httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: seen.append(str(request.url)) or reply)
+    monkeypatch.setattr(alexa_verify.httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+    if ok:
+        assert await alexa_verify.fetch_cert(URL) == b"cert"
+    else:
+        with pytest.raises(AlexaVerificationError):
+            await alexa_verify.fetch_cert(URL)
+    assert seen == [URL]
+
+
+async def test_disconnect_while_reading_is_not_a_server_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "layout_file_path", tmp_path / "layout.json")
+    sent = []
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": "/api/alexa/skill", "raw_path": b"/api/alexa/skill", "query_string": b"", "root_path": "",
+             "headers": [], "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8000)}
+    await create_app(build_interface_controller(mock_mode=True))(scope, receive, send)
+    assert sent[0]["status"] == 400
 
 
 async def test_known_bad_url_does_not_take_a_place_in_the_queue(ca, leaf):

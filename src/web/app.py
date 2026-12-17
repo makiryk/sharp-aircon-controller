@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request
 from pydantic import BaseModel, StrictBool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 
 from src.adapters.weather.client import fetch_weather, lookup_postal_code, normalize_postal
 from src.config import settings
@@ -152,15 +153,15 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
     @app.post("/api/alexa/skill")
     async def alexa_skill(http_request: Request):
         # この受け口だけは Cloudflare Access のログインを通らずに外から届くので、ここで送り主を確かめる
-        raw = b""
+        raw = bytearray()
         try:
             async for chunk in http_request.stream():
-                raw += chunk
+                raw.extend(chunk)
                 if len(raw) > MAX_BODY_BYTES:
                     raise AlexaVerificationError("本文が大きすぎます")
-            body = await http_request.app.state.alexa_verifier.verify(http_request.headers, raw)
-        except AlexaVerificationError as exc:
-            logger.warning("Alexa の受け口で要求を拒みました: %s", exc)
+            body = await http_request.app.state.alexa_verifier.verify(http_request.headers, bytes(raw))
+        except (AlexaVerificationError, ClientDisconnect) as exc:
+            logger.warning("Alexa の受け口で要求を拒みました: %s", str(exc) or type(exc).__name__)
             return JSONResponse(status_code=400, content={"detail": "Bad Request"})
 
         def response(text, end=True):
@@ -183,7 +184,7 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
         def slot(key):
             value = slots.get(key, {}) if isinstance(slots, dict) else {}
             value = value.get("value") if isinstance(value, dict) else None
-            return value if isinstance(value, str) else None
+            return value.strip() or None if isinstance(value, str) else None
         try:
             if name == "ComfortFeedbackIntent":
                 feelings = {"寒い": "cold", "暑い": "hot", "蒸し暑い": "humid", "じめじめする": "humid",

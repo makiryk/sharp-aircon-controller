@@ -39,7 +39,7 @@ WAIT_SECONDS = 5  # 順番待ちと取得を合わせた上限（Alexa は約 8 
 MAX_WAITING = 8
 MAX_FAILED = 64
 FAILED_SECONDS = 60
-TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?(Z|[+-]\d\d:\d\d)")
+TIMESTAMP = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-]\d\d:\d\d)", re.ASCII)
 
 
 class AlexaVerificationError(Exception):
@@ -64,16 +64,16 @@ def cert_url(value: str) -> str:
 
 
 async def fetch_cert(url: str) -> bytes:
-    async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=FETCH_SECONDS, follow_redirects=False) as client:
         async with client.stream("GET", url) as response:
             if response.status_code != 200:
                 raise AlexaVerificationError("証明書を取得できません")
-            data = b""
+            data = bytearray()
             async for chunk in response.aiter_bytes():
-                data += chunk
+                data.extend(chunk)
                 if len(data) > MAX_CERT_BYTES:
                     raise AlexaVerificationError("証明書が大きすぎます")
-            return data
+            return bytes(data)
 
 
 def _roots() -> Sequence[x509.Certificate]:
@@ -101,7 +101,9 @@ class AlexaVerifier:
         self._lock, self._waiting = asyncio.Lock(), 0
 
     async def verify(self, headers: Mapping[str, str], body: bytes) -> dict:
-        """確かめた本文を返す。通らなければ AlexaVerificationError。通信の要らない確認を先にする。"""
+        """確かめた本文を返す。headers のキーは小文字か、大文字小文字を区別しないもの（Starlette の Headers）。
+
+        通らなければ AlexaVerificationError。通信の要らない確認を先にする。"""
         if not self.skill_id:
             raise AlexaVerificationError("ALEXA_SKILL_ID が未設定です")
         url, signature = headers.get("signaturecertchainurl"), headers.get("signature-256")
@@ -142,11 +144,12 @@ class AlexaVerifier:
     def _check_timestamp(self, data: dict) -> None:
         request = data.get("request")
         value = request.get("timestamp") if isinstance(request, dict) else None
-        if not isinstance(value, str) or not TIMESTAMP.fullmatch(value):
+        match = TIMESTAMP.fullmatch(value) if isinstance(value, str) else None
+        if not match:
             raise AlexaVerificationError("時刻がありません")
         try:
             # Python 3.10 の fromisoformat は Z と、3・6 桁以外の小数を読めない
-            base, fraction, zone = re.fullmatch(r"([^.Z+]+?)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", value).groups()
+            base, fraction, zone = match.groups()
             sent = datetime.fromisoformat(f"{base}.{(fraction or '0'):0<6}{'+00:00' if zone == 'Z' else zone}")
             drift = abs((self._now() - sent).total_seconds())
         except (ValueError, OverflowError):
@@ -226,7 +229,7 @@ class AlexaVerifier:
         except (VerificationError, ValueError, x509.ExtensionNotFound):
             raise AlexaVerificationError("証明書を信頼できません") from None
         # 上の確認は *.amazon.com のような証明書も通すので、名前そのものが入っていることも確かめる
-        if CERT_NAME not in names:
+        if CERT_NAME not in (name.lower() for name in names):
             raise AlexaVerificationError("証明書を信頼できません（名前が違います）")
         if not isinstance(leaf.public_key(), rsa.RSAPublicKey):
             raise AlexaVerificationError("証明書の鍵の種類が違います")
