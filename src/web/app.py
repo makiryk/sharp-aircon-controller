@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request
 from pydantic import BaseModel, StrictBool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 
 from src.adapters.weather.client import fetch_weather, lookup_postal_code, normalize_postal
 from src.config import settings
@@ -21,6 +22,7 @@ from src.core.interface_service import InterfaceService, build_interface_control
 from src.core.scheduler import KNOWN_ERRORS, AutoAirconController
 from src.domain.aircon import AirconControlCommand, UserFeedback
 from src.domain.layout import FloorMapLayout
+from src.web.alexa_verify import MAX_BODY_BYTES, AlexaVerificationError, AlexaVerifier
 
 STATIC = Path(__file__).parent / "static"
 # Older lines kept str(exc); pass on only our fixed messages (KNOWN_ERRORS) or a bare exception type name.
@@ -61,6 +63,7 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
 
     app = FastAPI(title="SHARP 空間コンフォート", lifespan=lifespan)
     app.state.controller = controller if controller is not None else build_interface_controller(mock_mode)
+    app.state.alexa_verifier = AlexaVerifier(settings.alexa_skill_id)
     service = InterfaceService(app.state.controller)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
@@ -148,7 +151,19 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
         return await service.tune(force=True, user_feedback=body.user_feedback.model_dump(exclude_unset=True) if body and body.user_feedback is not None else None, room=body.room if body else None)
 
     @app.post("/api/alexa/skill")
-    async def alexa_skill(body: dict):
+    async def alexa_skill(http_request: Request):
+        # この受け口だけは Cloudflare Access のログインを通らずに外から届くので、ここで送り主を確かめる
+        raw = bytearray()
+        try:
+            async for chunk in http_request.stream():
+                raw.extend(chunk)
+                if len(raw) > MAX_BODY_BYTES:
+                    raise AlexaVerificationError("本文が大きすぎます")
+            body = await http_request.app.state.alexa_verifier.verify(http_request.headers, bytes(raw))
+        except (AlexaVerificationError, ClientDisconnect) as exc:
+            logger.warning("Alexa の受け口で要求を拒みました: %s", str(exc) or type(exc).__name__)
+            return JSONResponse(status_code=400, content={"detail": "Bad Request"})
+
         def response(text, end=True):
             return {"version": "1.0", "response": {
                 "outputSpeech": {"type": "PlainText", "text": text}, "shouldEndSession": end}}
@@ -168,7 +183,8 @@ def create_app(controller: Optional[AutoAirconController] = None, mock_mode: boo
         slots = intent.get("slots") or {}
         def slot(key):
             value = slots.get(key, {}) if isinstance(slots, dict) else {}
-            return value.get("value") if isinstance(value, dict) else None
+            value = value.get("value") if isinstance(value, dict) else None
+            return value.strip() or None if isinstance(value, str) else None
         try:
             if name == "ComfortFeedbackIntent":
                 feelings = {"寒い": "cold", "暑い": "hot", "蒸し暑い": "humid", "じめじめする": "humid",

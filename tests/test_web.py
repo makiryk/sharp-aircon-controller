@@ -1,4 +1,5 @@
 import copy
+import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -16,7 +17,9 @@ def web(tmp_path, monkeypatch):
     controller = build_interface_controller(mock_mode=True)
     controller.echonet_client.set_aircon_state = Mock(wraps=controller.echonet_client.set_aircon_state)
     controller.echonet_client.set_air_purifier_state = Mock(wraps=controller.echonet_client.set_air_purifier_state)
-    with TestClient(create_app(controller)) as client:
+    app = create_app(controller)
+    app.state.alexa_verifier = PassVerifier()
+    with TestClient(app) as client:
         yield client, controller
 
 
@@ -253,6 +256,12 @@ def test_feedback_allowed_values_and_comment_boundary(web, feeling):
     client, _ = web
     assert client.post("/api/ai/tune", json={"user_feedback": {
         "feeling": feeling, "comment": "x" * 200}}).status_code == 200
+
+
+class PassVerifier:
+    """署名の確認を飛ばす。確認そのものは test_alexa_verify.py で試す。"""
+    async def verify(self, headers, body):
+        return json.loads(body)
 
 
 def alexa(client, kind="IntentRequest", name=None, **slots):
