@@ -52,7 +52,7 @@ HA 側は、ha-pi-mcp の構築手順書 14.10 の 1〜4 を行う（VM 用の�
 6. `ssh oci-aircon bash /tmp/vm_deploy.sh switch` — もう一度 check をしてから入れ替える。**起動の直後から自動制御がエアコンを操作する。** 起動しなければ前の版に戻る。起動した後、周期が回って3台とも読めたことまで確かめる（最大で数分）。SSH が切れても最後まで進み、記録は `<アプリ>.deploy.log` に残る。
 7. 戻すとき、または switch が途中で止まったときは `ssh oci-aircon bash /tmp/vm_deploy.sh rollback`。前の版は `<アプリ>.prev`、戻す前の版は `<アプリ>.failed` に残る（どちらにも `.env` が入っているので、要らなくなったら消す）。
 
-HA と VM の Tailscale のアドレスが変わったときは、`HA_URL`・`SUMMARY_HOST` を環境変数で渡す。HA のエンティティの名前を変えるときは、`deploy/ha_entities.json` も直して配備し直す。
+HA と VM の Tailscale のアドレス（`HA_URL`・`SUMMARY_HOST`）は、リポジトリに入れず VM の `~/.aircon-deploy.env` に書く（`HA_URL="${HA_URL:-http://<HA の 100.x>}"` の形。スクリプトの既定値は見本）。一時的に変えるときは環境変数で渡す。HA のエンティティの名前を変えるときは、`deploy/ha_entities.json` も直して配備し直す。
 
 ### 2.4 配備の後
 - ha-pi-mcp の構築手順書 14.10 の 5 で、HA が VM の要約（`http://<VM の 100.x>:8001/api/summary`）を読むようにする。

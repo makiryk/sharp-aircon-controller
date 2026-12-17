@@ -9,6 +9,12 @@
 # 秘密（.env の値）は画面に出さない。switch と rollback は SSH が切れても最後まで進む（記録は <アプリ>.deploy.log）。
 set -euo pipefail
 
+# この家の値（HA と VM の Tailscale のアドレス）はリポジトリに入れず、VM の ~/.aircon-deploy.env に置く
+# （HA_URL="${HA_URL:-http://100.x.y.z}" のように書く）。下の既定値は見本。
+SITE_ENV="${SITE_ENV:-$HOME/.aircon-deploy.env}"
+# shellcheck disable=SC1090
+[ ! -f "$SITE_ENV" ] || . "$SITE_ENV"
+
 NAME=sharp-aircon-controller
 HA_URL="${HA_URL:-http://100.64.0.10}"
 SUMMARY_HOST="${SUMMARY_HOST:-100.64.0.20}"
