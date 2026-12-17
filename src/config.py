@@ -23,6 +23,9 @@ class Settings(BaseModel):
     sharp_aircon_ip: str = os.getenv("SHARP_AIRCON_IP", "")
     sharp_air_purifier_ip: str = os.getenv("SHARP_AIR_PURIFIER_IP", "")
     
+    # Alexa スキルの ID（amzn1.ask.skill. で始まる）。空なら /api/alexa/skill はすべて拒む（src/web/alexa_verify.py）
+    alexa_skill_id: str = os.getenv("ALEXA_SKILL_ID", "")
+
     web_host: str = os.getenv("WEB_HOST", "127.0.0.1")
     web_port: int = int(os.getenv("WEB_PORT", "8000"))
     min_change_interval_seconds: int = int(os.getenv("MIN_CHANGE_INTERVAL_SECONDS", "2400"))

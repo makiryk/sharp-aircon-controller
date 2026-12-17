@@ -13,6 +13,8 @@ dependencies = [
     "pydantic>=2.6.0",
     "python-dotenv>=1.0.0",
     "mcp>=1.28,<2",
+    "cryptography>=45",
+    "certifi",
 ]
 
 [project.optional-dependencies]
