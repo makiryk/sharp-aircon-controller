@@ -4,6 +4,7 @@ import logging
 import math
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,7 @@ DOMAINS = {"climate": "climate", "fan": "fan", "plasmacluster": "switch",
            "air_pollution": "binary_sensor", "illuminance": "binary_sensor",
            "outdoor_temperature": "sensor", "temperature": "sensor", "humidity": "sensor", "pm25": "sensor"}
 READ_TIMEOUT = 5
+RETRY_DELAY = 5
 CONFIRM_ATTEMPTS = 6
 
 
@@ -36,7 +38,8 @@ def number(value):
 
 class HomeAssistantClient:
     def __init__(self, layout, url, token, *, transport=None, modes_path=None,
-                 poll_interval=5, confirm_attempts=CONFIRM_ATTEMPTS, read_timeout=READ_TIMEOUT):
+                 poll_interval=5, confirm_attempts=CONFIRM_ATTEMPTS, read_timeout=READ_TIMEOUT,
+                 retry_delay=RETRY_DELAY):
         url, token = (url or "").strip(), (token or "").strip()
         if not url or not token:
             raise ValueError("HA_URL と HA_TOKEN が必要です")
@@ -45,6 +48,7 @@ class HomeAssistantClient:
         self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=self.read_timeout, transport=transport,
                                  headers={"Authorization": f"Bearer {token}"})
         self.poll_interval = poll_interval
+        self.retry_delay = retry_delay
         self.confirm_attempts = confirm_attempts
         self.lock = threading.Lock()
         self.path = Path(modes_path or PROJECT_ROOT / "data/ha_last_modes.json")
@@ -114,6 +118,17 @@ class HomeAssistantClient:
         data = self._get(entity, timeout)
         return data.get("state"), data.get("attributes") or {}
 
+    def _read_required(self, entity):
+        """必須のエンティティの読み取り。時間切れ・通信の失敗だけ、少し待って1回やり直す（設計 3.4）。
+        HA が答えたとき（4xx・5xx・unavailable）はやり直さない。"""
+        try:
+            return self._read(entity)
+        except httpx.TransportError as exc:
+            logger.warning("HA の %s を読めないため %s 秒後にやり直します（%s）",
+                           entity, self.retry_delay, type(exc).__name__)
+        time.sleep(self.retry_delay)
+        return self._read(entity)
+
     def _aux(self, row, key):
         if key not in row:
             return None
@@ -146,7 +161,7 @@ class HomeAssistantClient:
         row = self._row(ip, "climate")
         entity = row["climate"]
         read_at = datetime.now(timezone.utc)
-        state, attrs = self._read(entity)
+        state, attrs = self._read_required(entity)
         if state == "off":
             mode = self.modes.get(entity, "other")
         elif state in MODES.values():
@@ -165,7 +180,7 @@ class HomeAssistantClient:
                            plasmacluster=self._aux(row, "plasmacluster"), timestamp=read_at)
 
     def _fan(self, entity):
-        state, attrs = self._read(entity)
+        state, attrs = self._read_required(entity)
         if state not in ("on", "off"):
             raise ValueError("空気清浄機の状態が不明です")
         return state, attrs

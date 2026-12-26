@@ -67,6 +67,7 @@ class HA:
 
     def connect(self, url="http://test", token=None, **kwargs):
         kwargs.setdefault("poll_interval", 0.001)
+        kwargs.setdefault("retry_delay", 0.001)
         return HomeAssistantClient(self.layout, url, self.token if token is None else token,
                                    transport=httpx.MockTransport(self.handle), modes_path=self.path, **kwargs)
 
@@ -248,6 +249,43 @@ async def test_unavailable_goes_stale(ha, monkeypatch):
     monkeypatch.setattr("src.core.aggregator.datetime", Later)
     for device in ha.layout.devices:
         assert await ha.agg._collect(device) is None
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.ConnectTimeout, httpx.ConnectError,
+                                   httpx.RemoteProtocolError])
+async def test_required_read_retried_once(ha, monkeypatch, error):
+    waits = []
+    monkeypatch.setattr("src.adapters.homeassistant.client.time.sleep", waits.append)
+    assert HomeAssistantClient(ha.layout, "http://test", "secret", modes_path=ha.path,
+                               transport=httpx.MockTransport(ha.handle)).retry_delay == 5
+    for device, entity in zip(ha.layout.devices, ("climate.a", "fan.a")):
+        ha.gets, ha.get_responses = [], [error("timed out")]
+        assert not (await ha.agg._collect(device))[1].stale
+        assert [key for key, _ in ha.gets[:3]].count(entity) == 2
+        ha.gets, ha.get_responses = [], [error("timed out")] * 2
+        assert (await ha.agg._collect(device))[1].stale  # 2回目も失敗なら今までどおりキャッシュ
+        assert [key for key, _ in ha.gets] == [entity] * 2
+    assert waits == [ha.client.retry_delay] * 4
+
+
+async def test_answered_or_auxiliary_reads_not_retried(ha, monkeypatch):
+    sleep = Mock()
+    monkeypatch.setattr("src.adapters.homeassistant.client.time.sleep", sleep)
+    for code in (401, 404, 500, 503):
+        ha.gets, ha.get_responses = [], [code]
+        with pytest.raises(httpx.HTTPStatusError):
+            ha.client.get_aircon_state(AC)
+        assert len(ha.gets) == 1
+    ha.ac["state"], ha.gets = "unavailable", []
+    with pytest.raises(ValueError):
+        ha.client.get_aircon_state(AC)
+    assert len(ha.gets) == 1
+    ha.ac["state"], ha.gets = "heat", []
+    ha.get_responses = [200, httpx.ReadTimeout("timed out"), httpx.ReadTimeout("timed out")]
+    value = ha.client.get_aircon_state(AC)
+    assert value.is_on and value.outdoor_temperature is None and value.plasmacluster is None
+    assert len(ha.gets) == 3
+    sleep.assert_not_called()
 
 
 def test_fan(ha):
