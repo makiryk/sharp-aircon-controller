@@ -179,8 +179,9 @@ class HomeAssistantClient:
                            self._aux(row, "outdoor_temperature"), ip, mode_known=mode != "other",
                            plasmacluster=self._aux(row, "plasmacluster"), timestamp=read_at)
 
-    def _fan(self, entity):
-        state, attrs = self._read_required(entity)
+    @staticmethod
+    def _fan(reading):
+        state, attrs = reading
         if state not in ("on", "off"):
             raise ValueError("空気清浄機の状態が不明です")
         return state, attrs
@@ -188,7 +189,7 @@ class HomeAssistantClient:
     def get_air_purifier_state(self, ip):
         row = self._row(ip, "fan")
         read_at = datetime.now(timezone.utc)
-        state, attrs = self._fan(row["fan"])
+        state, attrs = self._fan(self._read_required(row["fan"]))
         level = 0
         if attrs.get("preset_mode") != "auto":
             try:
@@ -309,7 +310,7 @@ class HomeAssistantClient:
         if volume != "auto" and volume not in PERCENT:
             raise ValueError("空気清浄機の風量が不正です")
         try:
-            state, _ = self._fan(entity)
+            state, _ = self._fan(self._read(entity))
         except (httpx.HTTPError, ValueError):
             logger.warning("空気清浄機の状態を確認できないため、風量を送信しません")
             return WriteResult(failed=["volume"])

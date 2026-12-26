@@ -285,6 +285,9 @@ async def test_answered_or_auxiliary_reads_not_retried(ha, monkeypatch):
     value = ha.client.get_aircon_state(AC)
     assert value.is_on and value.outdoor_temperature is None and value.plasmacluster is None
     assert len(ha.gets) == 3
+    ha.gets, ha.get_responses = [], [httpx.ReadTimeout("timed out")]
+    result = ha.client.set_air_purifier_state(AP, "low")  # 風量を送る前の確かめは今までどおり1回だけ
+    assert result.failed == ["volume"] and len(ha.gets) == 1 and not ha.posts
     sleep.assert_not_called()
 
 
